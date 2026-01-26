@@ -17,6 +17,9 @@ datasets:
 
 guide:
   hint: hoi_better
+  use_contact_soft: true  # prevent distinct jumping behavior
+  use_contact_self: true
+  contact_pair: true  # save memory
 
 inner:
   use_j2d: true

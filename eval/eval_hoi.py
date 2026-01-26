@@ -605,6 +605,17 @@ def eval_hotclip_pose6d(
             # Create mesh list for each frame (same mesh for all frames)
             T = pred_wTo.shape[0]
 
+            if align_rt:
+                # do a PER-TRAJECTORY alignment: rigid transform to align the predicted and ground truth, only apply for baseline to give them advantage
+                gt_obj = mesh_utils.apply_transform(mesh_obj.verts_padded(), gt_wTo)
+                pred_obj = mesh_utils.apply_transform(mesh_obj.verts_padded(), pred_wTo)  # (T, P, 3)
+                T = gt_obj.shape[0]
+                _, r_align, t_align = align_pcl(gt_obj.reshape(-1, 3), pred_obj.reshape(-1, 3), fixed_scale=True)
+                align_mat = torch.eye(4, device=pred_wTo.device, dtype=pred_wTo.dtype)
+                align_mat[:3, :3] = r_align
+                align_mat[:3, 3] = t_align
+                pred_wTo = torch.matmul(align_mat.unsqueeze(0), pred_wTo)
+
             metrics = eval_pose(
                 gt_wTo,
                 pred_wTo,
@@ -766,7 +777,7 @@ def eval_hotclip_joints(
 
         left_gt, right_gt = get_hand_joints(gt_seq, hand_wrapper, force_fk=force_fk)
         left_pred, right_pred = get_hand_joints(pred_seq, hand_wrapper, force_fk=force_fk   )  # (T, J, 3)
-        print("left pred", left_pred.device, left_gt.device)
+
         left_pred = left_pred.to(device)
         right_pred = right_pred.to(device)
         left_gt = left_gt.to(device)

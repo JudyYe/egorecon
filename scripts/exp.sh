@@ -1,3 +1,4 @@
+
 preprocessing stage:
 - get observation
   - 2D joints
@@ -16,11 +17,21 @@ change condition:
 
 guidance:
 guide by different hand contact
-guide by key-frame object pose? 
+guide by key-frame object pose???? 
 
+python -m egorecon.training.test_hoi  -m  \
+  expname=ready/ours \
+  ckpt_index=model-20.pt \
+  testdata=h2o testdata.testsplit=valmini \
+  datasets.save_cache=false datasets.use_cache=false  \
+  test_folder=h2o/\${guide.hint}  eval=hoi_better test_num=10 \
+
+
+  
+--
 
 GOAL: 
-[x] optimize memory usage of guidance optimization: under 40G? 
+[x] optimize memory usage of guidance optimization: under 40G?  ~ 12978MB
 [x] soft contact for trainig to
 [x] motion feature
 [] use HaPTIC
@@ -61,7 +72,7 @@ python -m egorecon.training.test_hoi  -m  \
   ckpt_index=model-20.pt \
   testdata=hotclip_train testdata.testsplit=test50obj dyn_only=true \
   datasets.save_cache=false datasets.use_cache=false  \
-  test_folder=app/mem_debug_\${guide.hint}  eval=mem_debug guide.num_target_points=100 test_num=1 \
+  test_folder=app/mem_debug_\${guide.hint}  eval=hoi_better test_num=10 \
 
 
 
