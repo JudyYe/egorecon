@@ -82,8 +82,8 @@ def extract_hoi(
             # HOT3D-CLIP: 1408x1408 square -> (360, 360)
             target_size = (360, 360)
     
-    image_paths = glob(osp.join(image_dir, "*.jpg"))
-    print(f"query {osp.join(image_dir, '*.jpg')}, found {len(image_paths)} images")
+    image_paths = glob(osp.join(image_dir, "*.*g"))
+    print(f"query {osp.join(image_dir, '*.*g')}, found {len(image_paths)} images")
     image_paths = sorted(image_paths)
     images = [Image.open(image_path) for image_path in image_paths]
     images = [image.convert("RGB") for image in images]
@@ -627,11 +627,16 @@ def aggregate_prediction(opt):
         split_dict = json.load(f)
     seq_obj_list = split_dict[opt.testdata.testsplit]
 
-    pred_list = [
-        osp.join(save_dir, f"{seq_obj}.pkl")
-        for seq_obj in seq_obj_list
-        if osp.exists(osp.join(save_dir, f"{seq_obj}.pkl"))
-    ]
+    if opt.testdata.name == "h2o":
+        pred_list = []
+        for seq_obj in seq_obj_list:
+            pred_list += glob(osp.join(save_dir, f"{seq_obj}*.pkl"))
+    else:
+        pred_list = [
+            osp.join(save_dir, f"{seq_obj}.pkl")
+            for seq_obj in seq_obj_list
+            if osp.exists(osp.join(save_dir, f"{seq_obj}.pkl"))
+        ]
     # for hand, ignore object id
     seq_dict = {}
     # for object evaluation, save with object id
@@ -641,8 +646,8 @@ def aggregate_prediction(opt):
         with open(pred_file, "rb") as f:
             pred_dict = pickle.load(f)
         index = pred_dict["index"]
-        seq = index.split("_")[0]
-        obj_id = index.split("_")[1]
+        seq = "_".join(index.split("_")[:-1])
+        obj_id = index.split("_")[-1]
 
         for k, v in pred_dict.items():
             if isinstance(v, np.ndarray) and v.shape[0] == 1:
@@ -768,9 +773,20 @@ def main(opt):
 
     hand_file, obj_file = aggregate_prediction(opt)
     
-    eval_hotclip_pose6d(pred_file=obj_file, split=opt.testdata.testsplit, skip_not_there=True, )
-    eval_hotclip_hoi(obj_pred_file=obj_file, hand_pred_file=hand_file, split=opt.testdata.testsplit, skip_not_there=True)
-    eval_hotclip_joints(pred_file=hand_file, split=opt.testdata.testsplit, skip_not_there=True, )
+    # Prepare dataset-specific kwargs for evaluation
+    dataset_name = getattr(opt.testdata, "name", "hotclip")
+    ds_param = "h2o" if dataset_name == "h2o" else "hotclip"
+    
+    eval_kwargs = {
+        "gt_file": opt.testdata.data_path,
+        "split": opt.testdata.testsplit,
+        "skip_not_there": True,
+        "ds": ds_param,
+    }
+    
+    eval_hotclip_pose6d(pred_file=obj_file, **eval_kwargs, align_rt=True)
+    eval_hotclip_hoi(obj_pred_file=obj_file, hand_pred_file=hand_file, **eval_kwargs)
+    eval_hotclip_joints(pred_file=hand_file, **eval_kwargs)
 
     return
 

@@ -203,7 +203,8 @@ class HandToObjectDataset(Dataset):
         # Load processed data
         print(f"Loading data from {data_path}...")
         ds_name = getattr(self.data_cfg, "name", None)
-        self.processed_data = load_pickle(data_path, dataset_name=ds_name)
+        self.processed_data = load_pickle(data_path)
+
         print(f"Found {len(self.processed_data)} demonstrations")
         self.pose_dim = 9
 
@@ -395,6 +396,7 @@ class HandToObjectDataset(Dataset):
             self.processed_data.items(), desc="Creating windows"
         ):
             for obj_id, obj_data in demo_data["objects"].items():
+                print('obj_id', obj_id, "demo_id", demo_id)
                 obj_traj = obj_data["wTo"]
                 T = len(obj_traj)
 
@@ -422,6 +424,7 @@ class HandToObjectDataset(Dataset):
                         right_wrist, [3, 6], axis=-1
                     )
 
+                    print('obj_traj', obj_traj.shape)
                     object_pos = obj_traj[start_idx:end_idx][:, :3, 3]
                     object_rot_mat = obj_traj[start_idx:end_idx][:, :3, :3]
                     object_quat = R.from_matrix(object_rot_mat).as_quat()[
@@ -811,49 +814,53 @@ class HandToObjectDataset(Dataset):
         obj_idx = index.index(obj_id)
         mask = mask_data["hand_obj_mask"][obj_idx]  # (T, H, W)
         mask_valid = mask.sum(axis=(1,2)) > 10
+        obs = {
+            "mask": mask,
+            "mask_valid": mask_valid,
+        }
+        
 
         fp_dir = _get_fp_dir_path(self.data_cfg, self.opt.get("fp_index", "foundation_pose"))
         seq_path = osp.join(fp_dir, f"{seq}.npz")
         seq_obj_path = osp.join(fp_dir, f"{seq}_{obj_id}.npz")
+        fp_file = None
         if osp.exists(seq_path):
             fp_file = seq_path
         elif osp.exists(seq_obj_path):
             fp_file = seq_obj_path
         else:
-            raise FileNotFoundError(f"Foundation pose file not found for {seq} ({obj_id}) in {fp_dir}")
-        fp_data = np.load(fp_file, allow_pickle=True)
-        wTo_list = fp_data["wTo"]  # (num_objects, T, 4, 4)
-        valid_list = fp_data["valid"]  # (num_objects, T)
-        score_list = fp_data["score"]  # (num_objects, T)
-        valid_list = score_list > 0.9
-        index = fp_data["index"].tolist()  # array with object IDs
-        assert len(index) == wTo_list.shape[0] + 2
-        assert len(valid_list) == len(wTo_list)
+            print(f"Foundation pose file not found for {seq} ({obj_id}) in {fp_dir}")
         
-        obj_idx = index.index(obj_id) - 2
-        wTo = wTo_list[obj_idx]  # (T, 4, 4)
-        T = self.window_size
-        
-        orig_wTc = self.processed_data[seq]["wTc"]
-        canwTc = torch.FloatTensor(window["wTc"])
-        canwTc = geom_utils.se3_to_matrix_v2(canwTc)
-        cTw = geom_utils.inverse_rt_v2(torch.FloatTensor(orig_wTc))
-        # cTo = cTw @ wTo
-        canwTw = canwTc[0] @ cTw[0]
-        canwTo = canwTw[None].repeat(T, 1, 1) @ wTo 
-        canwTo = geom_utils.matrix_to_se3_v2(canwTo)
+        if fp_file is not None:
+            fp_data = np.load(fp_file, allow_pickle=True)
+            wTo_list = fp_data["wTo"]  # (num_objects, T, 4, 4)
+            valid_list = fp_data["valid"]  # (num_objects, T)
+            score_list = fp_data["score"]  # (num_objects, T)
+            valid_list = score_list > 0.9
+            index = fp_data["index"].tolist()  # array with object IDs
+            assert len(index) == wTo_list.shape[0] + 2
+            assert len(valid_list) == len(wTo_list)
+            
+            obj_idx = index.index(obj_id) - 2
+            wTo = wTo_list[obj_idx]  # (T, 4, 4)
+            T = self.window_size
+            
+            orig_wTc = self.processed_data[seq]["wTc"]
+            canwTc = torch.FloatTensor(window["wTc"])
+            canwTc = geom_utils.se3_to_matrix_v2(canwTc)
+            cTw = geom_utils.inverse_rt_v2(torch.FloatTensor(orig_wTc))
+            # cTo = cTw @ wTo
+            canwTw = canwTc[0] @ cTw[0]
+            canwTo = canwTw[None].repeat(T, 1, 1) @ wTo 
+            canwTo = geom_utils.matrix_to_se3_v2(canwTo)
 
-        valid = valid_list[obj_idx]
-        # if int(obj_id) == 6 and int(seq) == 2862:
-        #     print('valid', valid, score_list[obj_idx], valid_list[obj_idx])
-        #     import ipdb; ipdb.set_trace()
+            valid = valid_list[obj_idx]
+            # if int(obj_id) == 6 and int(seq) == 2862:
+            #     print('valid', valid, score_list[obj_idx], valid_list[obj_idx])
+            #     import ipdb; ipdb.set_trace()
 
-        obs = {
-            "mask": mask,
-            "mask_valid": mask_valid,
-            "wTo_shelf": canwTo,
-            "wTo_valid_shelf": valid, 
-        }
+            obs["wTo_shelf"] = canwTo
+            obs["wTo_valid_shelf"] = valid
 
         # addiontally load VLM predicted contact
         vlm_contact = load_vlm_contact(seq, obj_id, self.window_size)  # (T, 2) 0: no contact, 1: contact. -1: unknown

@@ -632,9 +632,12 @@ class CondGaussianDiffusion(nn.Module):
                 "j3d": batch['hand_raw'].reshape(b, T, -1, 3),
                 "j2d": j2d.reshape(b, T, -1, 2),
                 "j2d_vis": j2d_vis.reshape(b, T, -1),
-                'wTo': se3_to_wxyz_xyz(batch['wTo_shelf']),
-                'wTo_vis': batch['wTo_valid_shelf'].reshape(b, T, 1),
+                # 'wTo': se3_to_wxyz_xyz(batch['wTo_shelf']),
+                # 'wTo_vis': batch['wTo_valid_shelf'].reshape(b, T, 1),
             }
+        if "wTo_shelf" in batch:
+            obs['wTo'] = se3_to_wxyz_xyz(batch['wTo_shelf'])
+            obs['wTo_vis'] = batch['wTo_valid_shelf'].reshape(b, T, 1)
         if opt.get('vlm', False):
             obs["contact"] = batch['vlm_contact']
             obs["contact_vis"] = batch['vlm_vis']

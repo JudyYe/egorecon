@@ -4,14 +4,14 @@ data_path: ${.data_root_folder}/preprocess/dataset_contact.pkl
 object_mesh_dir: ${.data_root_folder}/object
 demo_id: null
 target_object_id: null
-split_file: ${.data_root_folder}/sets/split.json
+split_file: ${.data_root_folder}/sets/splits.json
 meta_file: ${paths.data_dir}/cache/metadata_theta.pkl
 
 trainsplit: train
 testsplit: valmini
 
 shelf: 
-  - ${..data_root_folder}/H2O/preprocess/dataset_contact_patched_hawor_camGT_gt.pkl
+  - ${..data_root_folder}/preprocess/dataset_contact_patched_hawor_camGT_gt.pkl
 
 syn: 
   - ${paths.data_dir}/cache/noise_stats_v2_camGT.pkl

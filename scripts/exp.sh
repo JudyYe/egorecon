@@ -24,7 +24,7 @@ python -m egorecon.training.test_hoi  -m  \
   ckpt_index=model-20.pt \
   testdata=h2o testdata.testsplit=valmini \
   datasets.save_cache=false datasets.use_cache=false  \
-  test_folder=h2o/\${guide.hint}  eval=hoi_better test_num=10 \
+  test_folder=h2o/\${guide.hint}  eval=ddim_long_better test_num=10 vlm=false \
 
 
   
