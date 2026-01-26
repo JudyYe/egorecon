@@ -19,6 +19,7 @@ from pytorch3d.structures import Meshes
 from tqdm import tqdm
 from eval.eval_hoi import eval_hotclip_pose6d, eval_hotclip_joints, eval_hotclip_hoi
 from ..manip.data import build_dataloader
+from ..manip.data.hand2obj_w_geom_motion import _get_image_dir_path
 from ..manip.model import build_model, fncmano_jax
 from ..manip.model.guidance_optimizer_hoi_jax import (
     do_guidance_optimization, JaxGuidanceParams
@@ -36,6 +37,19 @@ from .trainer_hoi import (
 device = torch.device("cuda:0")
 
 
+def _pt3d_viz_dataset_kwargs(opt):
+    """Return Pt3dVisualizer kwargs from testdata (lib, dataset_name, object_mesh_dir) for H2O etc."""
+    out = {}
+    if not hasattr(opt, "testdata"):
+        return out
+    td = opt.testdata
+    out["lib"] = td.name
+    out["dataset_name"] = td.name
+    if OmegaConf.select(td, "object_mesh_dir") is not None:
+        out["object_mesh_dir"] = str(td.object_mesh_dir)
+    return out
+
+
 def build_model_from_ckpt(opt):
     cfg_file = os.path.join(opt.exp_dir, "opt.yaml")
     with open(cfg_file, "r") as f:
@@ -51,14 +65,29 @@ def build_model_from_ckpt(opt):
 def extract_hoi(
     demo_id,
     fname,
+    data_cfg=None,
 ):
-    hot3d_dir = f"data/HOT3D-CLIP/extract_images-rot90/clip-{demo_id}"
-    image_paths = glob(osp.join(hot3d_dir, "*.jpg"))
-    print(f"query {osp.join(hot3d_dir, '*.jpg')}, found {len(image_paths)} images")
+    if data_cfg is None:
+        # Default to HOT3D-CLIP format for backward compatibility
+        image_dir = f"data/HOT3D-CLIP/extract_images-rot90/clip-{demo_id}"
+        target_size = (360, 360)
+    else:
+        image_dir = _get_image_dir_path(data_cfg, demo_id)
+        # Handle different image dimensions based on dataset
+        dataset_name = data_cfg.name
+        if dataset_name == "h2o":
+            # H2O: 720x1080 -> maintain aspect ratio (2:3) -> (360, 540)
+            target_size = (360, 540)
+        else:
+            # HOT3D-CLIP: 1408x1408 square -> (360, 360)
+            target_size = (360, 360)
+    
+    image_paths = glob(osp.join(image_dir, "*.jpg"))
+    print(f"query {osp.join(image_dir, '*.jpg')}, found {len(image_paths)} images")
     image_paths = sorted(image_paths)
     images = [Image.open(image_path) for image_path in image_paths]
     images = [image.convert("RGB") for image in images]
-    images = [image.resize((360, 360)) for image in images]
+    images = [image.resize(target_size) for image in images]
     os.makedirs(osp.dirname(fname), exist_ok=True)
     imageio.mimwrite(fname, images, fps=30)
 
@@ -105,12 +134,14 @@ def get_pred_obs_from_fp(sample, model_cfg):
 
 def test_fp(dl, opt, model_cfg):
     hand_wrapper = HandWrapper(opt.paths.mano_dir).to(device)
-    viz_off = Pt3dVisualizer(
-        exp_name=opt.expname,
-        save_dir=osp.join(opt.exp_dir, opt.test_folder),
-        mano_models_dir=opt.paths.mano_dir,
-        object_mesh_dir=opt.paths.object_mesh_dir,
-    )
+    viz_kw = {
+        "exp_name": opt.expname,
+        "save_dir": osp.join(opt.exp_dir, opt.test_folder),
+        "mano_models_dir": opt.paths.mano_dir,
+        "object_mesh_dir": opt.paths.object_mesh_dir,
+    }
+    viz_kw.update(_pt3d_viz_dataset_kwargs(opt))
+    viz_off = Pt3dVisualizer(**viz_kw)
     left_mano_model = fncmano_jax.MANOModel.load(Path("assets/mano"), side="left")
     right_mano_model = fncmano_jax.MANOModel.load(Path("assets/mano"), side="right")
 
@@ -169,7 +200,7 @@ def test_fp(dl, opt, model_cfg):
         fname = osp.join(
             model_cfg.exp_dir, opt.test_folder, "log", f"{index}_input.mp4"
         )
-        extract_hoi(sample["demo_id"][0], fname)
+        extract_hoi(sample["demo_id"][0], fname, data_cfg=opt.testdata)
 
         post_dict, debug_info = do_guidance_optimization(
             pred_dict=pred_dict,
@@ -227,12 +258,14 @@ def get_info_str(info, B, T):
 
 def test_guide_hand(diffusion_model: CondGaussianDiffusion, dl, opt, skip=False):
     model_cfg = diffusion_model.opt
-    viz_off = Pt3dVisualizer(
-        exp_name=opt.expname,
-        save_dir=osp.join(model_cfg.exp_dir, opt.test_folder),
-        mano_models_dir=opt.paths.mano_dir,
-        object_mesh_dir=opt.paths.object_mesh_dir,
-    )
+    viz_kw = {
+        "exp_name": opt.expname,
+        "save_dir": osp.join(model_cfg.exp_dir, opt.test_folder),
+        "mano_models_dir": opt.paths.mano_dir,
+        "object_mesh_dir": opt.paths.object_mesh_dir,
+    }
+    viz_kw.update(_pt3d_viz_dataset_kwargs(opt))
+    viz_off = Pt3dVisualizer(**viz_kw)
 
     for b, batch in enumerate(tqdm(dl)):
         if opt.test_num > 0 and b >= opt.test_num:
@@ -369,12 +402,14 @@ def guide_hand_one_sample(diffusion_model: CondGaussianDiffusion, opt, viz_off, 
 @torch.no_grad()
 def test_guided_generation(diffusion_model: CondGaussianDiffusion, dl, opt, skip=False):
     model_cfg = diffusion_model.opt
-    viz_off = Pt3dVisualizer(
-        exp_name=opt.expname,
-        save_dir=osp.join(model_cfg.exp_dir, opt.test_folder),
-        mano_models_dir=opt.paths.mano_dir,
-        object_mesh_dir=opt.paths.object_mesh_dir,
-    )
+    viz_kw = {
+        "exp_name": opt.expname,
+        "save_dir": osp.join(model_cfg.exp_dir, opt.test_folder),
+        "mano_models_dir": opt.paths.mano_dir,
+        "object_mesh_dir": opt.paths.object_mesh_dir,
+    }
+    viz_kw.update(_pt3d_viz_dataset_kwargs(opt))
+    viz_off = Pt3dVisualizer(**viz_kw)
 
     # add guidance
     for b, batch in enumerate(tqdm(dl)):
@@ -412,7 +447,7 @@ def test_guided_generation(diffusion_model: CondGaussianDiffusion, dl, opt, skip
         fname = osp.join(
             model_cfg.exp_dir, opt.test_folder, "log", f"{index}_input.mp4"
         )
-        extract_hoi(sample["demo_id"][0], fname)
+        extract_hoi(sample["demo_id"][0], fname, data_cfg=opt.testdata)
 
         # visualize gt
         gt = diffusion_model.decode_dict(

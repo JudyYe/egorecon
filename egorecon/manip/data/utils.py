@@ -88,18 +88,21 @@ def get_norm_stats(metafile, opt, field='target'):
 #     return 
 
 
-def load_pickle(path, num=-1):
+def load_pickle(path, num=-1, dataset_name=None):
     """Load and return the object stored in a pickle file."""
-    # with open(path, "rb") as f:
-    #     return pickle.load(f)
     if path.endswith(".pkl"):
         with open(path, "rb") as f:
             all_seq = pickle.load(f)
 
         all_processed_data = {}
         if "right_hand" in all_seq:
-            # don't need to process
             all_processed_data = all_seq
+        elif dataset_name == "h2o":
+            for i, (clip, anno_clip) in enumerate(all_seq.items()):
+                if num > 0 and i >= num:
+                    break
+                processed_data = decode_h2o(anno_clip)
+                all_processed_data[clip] = processed_data
         else:
             for i, (seq, data) in enumerate(all_seq.items()):
                 if num > 0 and i >= num:
@@ -108,15 +111,63 @@ def load_pickle(path, num=-1):
                 all_processed_data[seq] = processed_data
 
     elif path.endswith(".npz"):
-        # Legacy support for mini dataset
         data = np.load(path, allow_pickle=True)
         seq_index = osp.basename(path).split(".")[0]
-
         processed_data = decode_npz(data)
-
         all_processed_data = {seq_index: processed_data}
 
     return all_processed_data
+
+
+def decode_h2o(anno_clip):
+    """
+    Decode H2O per-clip annotation into processed_data format.
+    H2O dataset_contact.pkl is keyed by clip (not clip_obj). Object names
+    are found in anno[clip].keys(); reserved keys are global data.
+    """
+    keys = list(anno_clip.keys()) if hasattr(anno_clip, "keys") else list(anno_clip)
+
+    RESERVED = {"wTc", "intrinsic", "objects", "left_hand", "right_hand"}
+
+    def is_reserved(k):
+        return (
+            k in RESERVED
+            or k.startswith("left_hand_")
+            or k.startswith("right_hand_")
+        )
+
+    object_names = [k for k in keys if not is_reserved(k)]
+    objects = {}
+    for n in object_names:
+        val = anno_clip[n]
+        objects[n] = val if isinstance(val, dict) else {"wTo": val}
+
+    processed = {"objects": objects, "left_hand": {}, "right_hand": {}}
+
+    if "left_hand" in anno_clip and isinstance(anno_clip["left_hand"], dict):
+        processed["left_hand"] = anno_clip["left_hand"]
+    else:
+        for k in keys:
+            if k.startswith("left_hand_"):
+                processed["left_hand"][k.replace("left_hand_", "")] = np.asarray(
+                    anno_clip[k]
+                )
+
+    if "right_hand" in anno_clip and isinstance(anno_clip["right_hand"], dict):
+        processed["right_hand"] = anno_clip["right_hand"]
+    else:
+        for k in keys:
+            if k.startswith("right_hand_"):
+                processed["right_hand"][k.replace("right_hand_", "")] = np.asarray(
+                    anno_clip[k]
+                )
+
+    if "wTc" in anno_clip:
+        processed["wTc"] = np.asarray(anno_clip["wTc"])
+    if "intrinsic" in anno_clip:
+        processed["intrinsic"] = np.asarray(anno_clip["intrinsic"])
+
+    return processed
 
 
 def decode_npz(data):
