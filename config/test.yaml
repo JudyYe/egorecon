@@ -55,3 +55,16 @@ vlm: false
 contact_every: 1  # by default
 skip: false
 fp_index: foundation_pose
+
+# Collision optimization config (for test_mode == "collision")
+collision:
+  optimize_target: hands_only  # "hands_only" or "wto_and_hands"
+  penetration_weight: 10.0
+  contact_weight: 10.0
+  regularization_weight: 1.0
+  temporal_weight: 500.0
+  use_contact_zone: false  # If true, only use vertices in contact zone for contact loss
+  max_iters: 1000
+  lr: 1e-3
+  sdf_voxel_resolution: 64
+  sdf_cache_dir: data/HOT3D-CLIP/object_models_eval_sdf_watertight  # Optional: directory to cache SDF files

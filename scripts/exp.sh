@@ -1,3 +1,4 @@
+
 preprocessing stage:
 - get observation
   - 2D joints
@@ -16,11 +17,62 @@ change condition:
 
 guidance:
 guide by different hand contact
-guide by key-frame object pose? 
+guide by key-frame object pose???? 
 
+
+python -m egorecon.training.test_hoi  -m  \
+  expname=ready/ours \
+  ckpt_index=model-20.pt eval=ddim_long \
+  testdata=hotclip_train testdata.testsplit=test50obj dyn_only=true \
+  test_folder=rot_\${guide.hint}_vlm\${vlm}_skip\${contact_every}_\${post.rel_contact_weight}  \
+  contact_every=10  vlm=true  post.rel_contact_weight=10 \
+  +engine=move engine.exclude=move1+move2+humanoid1 engine.slurm_job_name=\${test_folder}
+
+
+python -m scripts.debug_collision_optimizer --debug_state_path outputs/first_frame_hoi/firstFalse_dynTrue_static100_contact_100_smoothness10/rot_hoi_better_vlmTrue_skip10_True_1/collision/003078_000017_debug.pkl
+
+
+
+
+python -m egorecon.training.test_hoi  -m  \
+  expname=ready/ours \
+  ckpt_index=model-20.pt \
+  testdata=hotclip_train testdata.testsplit=test50obj \
+  datasets.save_cache=false datasets.use_cache=false  \
+  test_folder=time  eval=ddim_long_better test_num=5 \
+
+
+python -m egorecon.training.test_hoi  -m  \
+  expname=ready/ours \
+  ckpt_index=model-20.pt \
+  testdata=hotclip_train testdata.testsplit=test50obj \
+  datasets.save_cache=false datasets.use_cache=false  \
+  test_folder=rot_hoi_better_vlmTrue_skip10_True_1  eval=ddim_long_better test_num=5 test_mode=contact_f1 \
+
+
+python -m egorecon.training.test_hoi  -m  \
+  expname=ready/ours \
+  ckpt_index=model-20.pt \
+  testdata=hotclip_train testdata.testsplit=test50obj \
+  datasets.save_cache=false datasets.use_cache=false  \
+  test_folder=rot_hoi_better_vlmTrue_skip10_True_1  eval=ddim_long_better test_num=1 test_mode=collision \
+
+
+
+
+python -m egorecon.training.test_hoi  -m  \
+  expname=ready/ours \
+  ckpt_index=model-20.pt \
+  testdata=h2o testdata.testsplit=valmini \
+  datasets.save_cache=false datasets.use_cache=false  \
+  test_folder=h2o/\${guide.hint}  eval=ddim_long_better test_num=10 vlm=false \
+
+
+  
+--
 
 GOAL: 
-[x] optimize memory usage of guidance optimization: under 40G? 
+[x] optimize memory usage of guidance optimization: under 40G?  ~ 12978MB
 [x] soft contact for trainig to
 [x] motion feature
 [] use HaPTIC
@@ -61,7 +113,7 @@ python -m egorecon.training.test_hoi  -m  \
   ckpt_index=model-20.pt \
   testdata=hotclip_train testdata.testsplit=test50obj dyn_only=true \
   datasets.save_cache=false datasets.use_cache=false  \
-  test_folder=app/mem_debug_\${guide.hint}  eval=mem_debug guide.num_target_points=100 test_num=1 \
+  test_folder=app/mem_debug_\${guide.hint}  eval=hoi_better test_num=10 \
 
 
 

@@ -18,13 +18,13 @@ datasets:
 post_guidance: true
 inner_guidance: true
 guide:
-  hint: hand_guide
+  hint: hoi_better
   use_contact_soft: true
   use_contact_self: true
 
 inner:
-  use_j2d: false
-  j2d_weight: 0.0
+  use_j2d: true
+  j2d_weight: 10.0
   use_hand_local: false
   hand_local_weight: 0.01
   use_hand_smoothness: true
@@ -36,7 +36,7 @@ inner:
   static_weight: 1.0
   use_reproj_com: false
   use_reproj_cd: false
-  use_reproj_cd_one_way: false
+  use_reproj_cd_one_way: true
   use_abs_contact: false
   use_rel_contact: false
   use_obj_smoothness: true

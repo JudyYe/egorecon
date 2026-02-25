@@ -30,6 +30,82 @@ from .utils import get_norm_stats, load_pickle, to_tensor
 from scripts.run_foundation_pose import linear_interpolation_nd
 from preprocess.vlm_query_hot3d import load_vlm_contact
 
+
+def _get_image_dir_path(data_cfg, seq):
+    """Get dataset-specific image directory path for a sequence.
+    
+    Args:
+        data_cfg: Dataset configuration object with 'name' and 'data_root_folder' attributes
+        seq: Sequence ID (demo_id)
+    
+    Returns:
+        Path to image directory for the sequence
+    """
+    dataset_name = data_cfg.name
+    data_root = data_cfg.data_root_folder
+    
+    if dataset_name == "h2o":
+        # H2O format: data_dir/IMG_INDEX/seq/*.jpg
+        return osp.join(data_root, "extract_images-rot90", seq)
+    elif dataset_name == "hotclip":
+        # HOT3D-CLIP format: data_root/HOT3D-CLIP/extract_images-rot90/clip-{seq}
+        # Note: data_root is typically "data/", so full path is "data/HOT3D-CLIP/extract_images-rot90/clip-{seq}"
+        return osp.join(data_root, "HOT3D-CLIP", "extract_images-rot90", f"clip-{seq}")
+    else:
+        # Default to HOT3D-CLIP format for backward compatibility
+        return osp.join(data_root, "HOT3D-CLIP", "extract_images-rot90", f"clip-{seq}")
+
+
+def _get_mask_file_path(data_cfg, seq):
+    """Get dataset-specific mask file path for a sequence.
+    
+    Args:
+        data_cfg: Dataset configuration object with 'name' and 'data_root_folder' attributes
+        seq: Sequence ID (demo_id)
+    
+    Returns:
+        Path to mask .npz file for the sequence
+    """
+    dataset_name = data_cfg.name
+    data_root = data_cfg.data_root_folder
+    
+    if dataset_name == "h2o":
+        # H2O format: data_dir/gt_mask/seq.npz
+        return osp.join(data_root, "gt_mask", f"{seq}.npz")
+    elif dataset_name == "hotclip":
+        # HOT3D-CLIP format: data_root/HOT3D-CLIP/gt_mask/{seq}.npz
+        # Note: data_root is typically "data/", so full path is "data/HOT3D-CLIP/gt_mask/{seq}.npz"
+        return osp.join(data_root, "HOT3D-CLIP", "gt_mask", f"{seq}.npz")
+    else:
+        # Default to HOT3D-CLIP format for backward compatibility
+        return osp.join(data_root, "HOT3D-CLIP", "gt_mask", f"{seq}.npz")
+
+
+def _get_fp_dir_path(data_cfg, fp_index="foundation_pose"):
+    """Get dataset-specific foundation pose directory path.
+    
+    Args:
+        data_cfg: Dataset configuration object with 'name' and 'data_root_folder' attributes
+        fp_index: Foundation pose subdirectory name (default: "foundation_pose")
+    
+    Returns:
+        Path to foundation pose directory
+    """
+    dataset_name = data_cfg.name
+    data_root = data_cfg.data_root_folder
+    
+    if dataset_name == "h2o":
+        # H2O format: data_dir/{fp_index}/
+        return osp.join(data_root, fp_index)
+    elif dataset_name == "hotclip":
+        # HOT3D-CLIP format: data_root/HOT3D-CLIP/{fp_index}/
+        # Note: data_root is typically "data/", so full path is "data/HOT3D-CLIP/{fp_index}/"
+        return osp.join(data_root, "HOT3D-CLIP", fp_index)
+    else:
+        # Default to HOT3D-CLIP format for backward compatibility
+        return osp.join(data_root, "HOT3D-CLIP", fp_index)
+
+
 class HandToObjectDataset(Dataset):
     """
     Dataset for hand-to-object trajectory denoising.
@@ -126,11 +202,16 @@ class HandToObjectDataset(Dataset):
 
         # Load processed data
         print(f"Loading data from {data_path}...")
+        ds_name = getattr(self.data_cfg, "name", None)
         self.processed_data = load_pickle(data_path)
+
         print(f"Found {len(self.processed_data)} demonstrations")
         self.pose_dim = 9
 
-        self.processed_data = self._filter_data()
+        if getattr(self.data_cfg, "name", None) == "h2o":
+            self.processed_data = self._filter_data_h2o()
+        else:
+            self.processed_data = self._filter_data()
         print(
             f"Filtered to demo: {single_demo} object: {single_object}, total: {len(self.processed_data)} demonstrations for overfitting"
         )
@@ -150,11 +231,12 @@ class HandToObjectDataset(Dataset):
         print(f"Creating windows for {self.split}...")
         self.windows = self._create_windows()
         print("Created ", len(self.windows), " windows")
-        print("Filtering dynamic windows...")
-        if self.opt.dyn_only:
-            # only keep the dynamic windows
-            self._filter_windows(threshold=self.motion_threshold)
-            print(f"Filtered to {len(self.windows)} dynamic windows")
+        if getattr(self.data_cfg, "name", None) != "h2o":
+            print("Filtering dynamic windows...")
+            if self.opt.dyn_only:
+                # only keep the dynamic windows
+                self._filter_windows(threshold=self.motion_threshold)
+                print(f"Filtered to {len(self.windows)} dynamic windows")
 
         # Apply train/validation split
         print(f"Created {len(self.windows)} {self.split} windows")
@@ -210,10 +292,14 @@ class HandToObjectDataset(Dataset):
 
         self.obj_bps = self.bps["obj"]
 
-        # Load object geometry
+        # Load object geometry; use data_cfg.object_mesh_dir and lib for H2O etc.
         self.object_library = {}
+        obj_dir = getattr(self.data_cfg, "object_mesh_dir", None)
+        if obj_dir is None:
+            obj_dir = self.opt.paths.object_mesh_dir
+        lib = getattr(self.data_cfg, "name", "hotclip")
         self.object_library_mesh = Pt3dVisualizer.setup_template(
-            self.opt.paths.object_mesh_dir
+            obj_dir, lib=lib
         )
         for uid, mesh in self.object_library_mesh.items():
             self.object_library[uid] = sample_points_from_meshes(mesh, 50000)
@@ -263,6 +349,18 @@ class HandToObjectDataset(Dataset):
 
         return filtered_data
 
+    def _filter_data_h2o(self):
+        """Filter H2O data by clip only. Includes ALL objects from anno[clip].keys() for each clip."""
+        filtered_data = {}
+        seq_list = json.load(open(self.split_file))[self.split]
+        
+        for clip in seq_list:
+            if clip not in self.processed_data:
+                continue
+            filtered_data[clip] = {k: v for k, v in self.processed_data[clip].items()}
+
+        return filtered_data
+
     def _filter_windows(self, threshold=0.05):
         """Filter windows to only include dynamic windows."""
         origin_size = len(self.windows)
@@ -298,6 +396,7 @@ class HandToObjectDataset(Dataset):
             self.processed_data.items(), desc="Creating windows"
         ):
             for obj_id, obj_data in demo_data["objects"].items():
+                print('obj_id', obj_id, "demo_id", demo_id)
                 obj_traj = obj_data["wTo"]
                 T = len(obj_traj)
 
@@ -325,6 +424,7 @@ class HandToObjectDataset(Dataset):
                         right_wrist, [3, 6], axis=-1
                     )
 
+                    print('obj_traj', obj_traj.shape)
                     object_pos = obj_traj[start_idx:end_idx][:, :3, 3]
                     object_rot_mat = obj_traj[start_idx:end_idx][:, :3, :3]
                     object_quat = R.from_matrix(object_rot_mat).as_quat()[
@@ -704,8 +804,9 @@ class HandToObjectDataset(Dataset):
 
         seq = window["demo_id"]
         obj_id = window["object_id"]
+        print('obj_id', obj_id)
 
-        mask_file = osp.join("data/HOT3D-CLIP/gt_mask", f"{seq}.npz")
+        mask_file = _get_mask_file_path(self.data_cfg, seq)
         mask_data = np.load(mask_file, allow_pickle=True)
         index = mask_data["index"].tolist()
         assert len(index) == mask_data["hand_obj_mask"].shape[0]
@@ -713,49 +814,53 @@ class HandToObjectDataset(Dataset):
         obj_idx = index.index(obj_id)
         mask = mask_data["hand_obj_mask"][obj_idx]  # (T, H, W)
         mask_valid = mask.sum(axis=(1,2)) > 10
+        obs = {
+            "mask": mask,
+            "mask_valid": mask_valid,
+        }
+        
 
-        fp_dir = osp.join("data/HOT3D-CLIP", self.opt.get("fp_index", "foundation_pose"))
+        fp_dir = _get_fp_dir_path(self.data_cfg, self.opt.get("fp_index", "foundation_pose"))
         seq_path = osp.join(fp_dir, f"{seq}.npz")
         seq_obj_path = osp.join(fp_dir, f"{seq}_{obj_id}.npz")
+        fp_file = None
         if osp.exists(seq_path):
             fp_file = seq_path
         elif osp.exists(seq_obj_path):
             fp_file = seq_obj_path
         else:
-            raise FileNotFoundError(f"Foundation pose file not found for {seq} ({obj_id}) in {fp_dir}")
-        fp_data = np.load(fp_file, allow_pickle=True)
-        wTo_list = fp_data["wTo"]  # (num_objects, T, 4, 4)
-        valid_list = fp_data["valid"]  # (num_objects, T)
-        score_list = fp_data["score"]  # (num_objects, T)
-        valid_list = score_list > 0.9
-        index = fp_data["index"].tolist()  # array with object IDs
-        assert len(index) == wTo_list.shape[0] + 2
-        assert len(valid_list) == len(wTo_list)
+            print(f"Foundation pose file not found for {seq} ({obj_id}) in {fp_dir}")
         
-        obj_idx = index.index(obj_id) - 2
-        wTo = wTo_list[obj_idx]  # (T, 4, 4)
-        T = self.window_size
-        
-        orig_wTc = self.processed_data[seq]["wTc"]
-        canwTc = torch.FloatTensor(window["wTc"])
-        canwTc = geom_utils.se3_to_matrix_v2(canwTc)
-        cTw = geom_utils.inverse_rt_v2(torch.FloatTensor(orig_wTc))
-        # cTo = cTw @ wTo
-        canwTw = canwTc[0] @ cTw[0]
-        canwTo = canwTw[None].repeat(T, 1, 1) @ wTo 
-        canwTo = geom_utils.matrix_to_se3_v2(canwTo)
+        if fp_file is not None:
+            fp_data = np.load(fp_file, allow_pickle=True)
+            wTo_list = fp_data["wTo"]  # (num_objects, T, 4, 4)
+            valid_list = fp_data["valid"]  # (num_objects, T)
+            score_list = fp_data["score"]  # (num_objects, T)
+            valid_list = score_list > 0.9
+            index = fp_data["index"].tolist()  # array with object IDs
+            assert len(index) == wTo_list.shape[0] + 2
+            assert len(valid_list) == len(wTo_list)
+            
+            obj_idx = index.index(obj_id) - 2
+            wTo = wTo_list[obj_idx]  # (T, 4, 4)
+            T = self.window_size
+            
+            orig_wTc = self.processed_data[seq]["wTc"]
+            canwTc = torch.FloatTensor(window["wTc"])
+            canwTc = geom_utils.se3_to_matrix_v2(canwTc)
+            cTw = geom_utils.inverse_rt_v2(torch.FloatTensor(orig_wTc))
+            # cTo = cTw @ wTo
+            canwTw = canwTc[0] @ cTw[0]
+            canwTo = canwTw[None].repeat(T, 1, 1) @ wTo 
+            canwTo = geom_utils.matrix_to_se3_v2(canwTo)
 
-        valid = valid_list[obj_idx]
-        # if int(obj_id) == 6 and int(seq) == 2862:
-        #     print('valid', valid, score_list[obj_idx], valid_list[obj_idx])
-        #     import ipdb; ipdb.set_trace()
+            valid = valid_list[obj_idx]
+            # if int(obj_id) == 6 and int(seq) == 2862:
+            #     print('valid', valid, score_list[obj_idx], valid_list[obj_idx])
+            #     import ipdb; ipdb.set_trace()
 
-        obs = {
-            "mask": mask,
-            "mask_valid": mask_valid,
-            "wTo_shelf": canwTo,
-            "wTo_valid_shelf": valid, 
-        }
+            obs["wTo_shelf"] = canwTo
+            obs["wTo_valid_shelf"] = valid
 
         # addiontally load VLM predicted contact
         vlm_contact = load_vlm_contact(seq, obj_id, self.window_size)  # (T, 2) 0: no contact, 1: contact. -1: unknown

@@ -2,6 +2,7 @@ import logging
 import math
 import os
 import os.path as osp
+import time
 from inspect import isfunction
 
 import numpy as np
@@ -520,6 +521,8 @@ class CondGaussianDiffusion(nn.Module):
     @staticmethod
     def get_obs(opt, guide, batch, shape):
         obs = {}
+        b, T = shape[:2]
+
         if opt.guide.hint == "hand_guide":
             return CondGaussianDiffusion._get_obs_hand_guide(opt, guide, batch, shape)
         if guide:
@@ -593,7 +596,6 @@ class CondGaussianDiffusion(nn.Module):
                 # x2d = project(batch['newPoints'], batch['target_raw'], batch['wTc'], batch['intr'], ndc=True)
                 x2d = project(batch['wTc'], batch['intr'], batch['newPoints'], batch['wTo'], ndc=True)
                 # if self.opt.guide.hint == "reproj_cd":
-                b, T = shape[:2]
                 ind_list = []
                 kP = 100
                 for t in range(T):
@@ -632,10 +634,15 @@ class CondGaussianDiffusion(nn.Module):
                 "j3d": batch['hand_raw'].reshape(b, T, -1, 3),
                 "j2d": j2d.reshape(b, T, -1, 2),
                 "j2d_vis": j2d_vis.reshape(b, T, -1),
-                'wTo': se3_to_wxyz_xyz(batch['wTo_shelf']),
-                'wTo_vis': batch['wTo_valid_shelf'].reshape(b, T, 1),
+                # 'wTo': se3_to_wxyz_xyz(batch['wTo_shelf']),
+                # 'wTo_vis': batch['wTo_valid_shelf'].reshape(b, T, 1),
             }
+        if "wTo_shelf" in batch:
+            obs['wTo'] = se3_to_wxyz_xyz(batch['wTo_shelf'])
+            obs['wTo_vis'] = batch['wTo_valid_shelf'].reshape(b, T, 1)
+        
         if opt.get('vlm', False):
+            print("swap vlm")
             obs["contact"] = batch['vlm_contact']
             obs["contact_vis"] = batch['vlm_vis']
 
@@ -662,15 +669,20 @@ class CondGaussianDiffusion(nn.Module):
             **kwargs,
         )
 
-        if rtn_x_list:
+        if rtn_x_list or isinstance(rtn, tuple):
             motion = rtn[0]
+            rtn_dict = rtn[1] if len(rtn) > 1 else {}
         else:
             motion = rtn
+            rtn_dict = {}
 
         motion_raw = self.denormalize_data(motion)
         info = {"motion": motion_raw}
-        if rtn_x_list:
-            info.update(rtn[1])
+        if rtn_x_list or isinstance(rtn, tuple):
+            info.update(rtn_dict)
+        # Also include timing if available (even when rtn_x_list=False)
+        if 'timing' in rtn_dict:
+            info['timing'] = rtn_dict['timing']
         return motion_raw, info
         # return motion_raw, {"motion": motion}
 
@@ -1079,11 +1091,18 @@ class CondGaussianDiffusion(nn.Module):
         ts = quadratic_ts()
         # x_list = []
         rtn = {'x_list': [], 'x_0_packed_pred': [], 'info_inner': [], 'info_post': None}
+        
+        # Timing accumulators for generation_step and guidance_step
+        generation_step_total_time = 0.0
+        guidance_step_total_time = 0.0
+        
         for i in tqdm(range(len(ts) - 1)):
             print(f"Sampling {i}/{len(ts) - 1}")
             t = ts[i]
             t_next = ts[i + 1]
 
+            # denoise - generation_step (forward diffusion)
+            gen_step_start = time.time()
             with torch.inference_mode():
                 # Chop everything into windows.
                 x_0_packed_pred = torch.zeros_like(x_t_packed)
@@ -1119,8 +1138,8 @@ class CondGaussianDiffusion(nn.Module):
                     # Store current window's prediction for next iteration
                     prev_model_x0_pred = model_x0_pred
 
-
             x_0_packed_pred = x_0_packed_pred / overlap_weights
+            generation_step_total_time += time.time() - gen_step_start
 
             sigma_t = torch.cat(
                 [
@@ -1132,7 +1151,10 @@ class CondGaussianDiffusion(nn.Module):
                 ]
             )
             if guide:
+                # guidance_step (guide_jax)
+                guide_step_start = time.time()
                 x_0_packed_pred, info = self.guide_jax(x_0_packed_pred, model_kwargs=kwargs, t=t)
+                guidance_step_total_time += time.time() - guide_step_start
                 rtn['info_inner'].append(info)
             x_t_packed = (
                 torch.sqrt(alpha_bar_t[t_next]) * x_0_packed_pred
@@ -1150,9 +1172,20 @@ class CondGaussianDiffusion(nn.Module):
 
         if self.opt.post_guidance and kwargs.get('guide', False):
             x_0_packed_pred, info = self.guide_jax(x_0_packed_pred, model_kwargs=kwargs)
-            rtn['info_post'].append(info)
+            rtn['info_post'] = info
+        
+        # Store timing information in rtn dict
+        if guide:
+            rtn['timing'] = {
+                'generation_step_total': generation_step_total_time,
+                'guidance_step_total': guidance_step_total_time,
+            }
+        
         if rtn_x_list:
             return x_t_packed, rtn
+        # Even when rtn_x_list=False, return timing if guide=True so it can be accessed
+        if guide:
+            return x_t_packed, {'timing': rtn['timing']}
         return x_t_packed
 
 
@@ -1187,16 +1220,23 @@ class CondGaussianDiffusion(nn.Module):
         ts = quadratic_ts()
         # x_list = []
         rtn = {'x_list': [], 'x_0_packed_pred': [], 'info_inner': [], 'info_post': None}
+        
+        # Timing accumulators for generation_step and guidance_step
+        generation_step_total_time = 0.0
+        guidance_step_total_time = 0.0
+        
         for i in tqdm(range(len(ts) - 1)):
             print(f"Sampling {i}/{len(ts) - 1}")
             t = ts[i]
             t_next = ts[i + 1]
 
             t_pt = torch.full((b,), t, device=device, dtype=torch.long)
-            # denoise
+            # denoise - generation_step (forward diffusion)
+            gen_step_start = time.time()
             c = self.get_cond(x_cond, x_t_packed, t_pt, newPoints, hand_raw)
             model_output = self.denoise_fn(x_t_packed, t_pt, c, padding_mask,)
             x_0_packed_pred = self.predict_start_from_noise_new(x_t_packed, t=t, noise=model_output)
+            generation_step_total_time += time.time() - gen_step_start
 
             sigma_t = torch.cat(
                 [
@@ -1208,7 +1248,10 @@ class CondGaussianDiffusion(nn.Module):
                 ]
             )
             if guide:
+                # guidance_step (guide_jax)
+                guide_step_start = time.time()
                 x_0_packed_pred, info = self.guide_jax(x_0_packed_pred, model_kwargs=kwargs, t=t)
+                guidance_step_total_time += time.time() - guide_step_start
                 rtn['info_inner'].append(info)
             x_t_packed = (
                 torch.sqrt(alpha_bar_t[t_next]) * x_0_packed_pred
@@ -1226,9 +1269,20 @@ class CondGaussianDiffusion(nn.Module):
 
         if self.opt.post_guidance and kwargs.get('guide', False):
             x_0_packed_pred, info = self.guide_jax(x_0_packed_pred, model_kwargs=kwargs)
-            rtn['info_post'].append(info)
+            rtn['info_post'] = info
+        
+        # Store timing information in rtn dict
+        if guide:
+            rtn['timing'] = {
+                'generation_step_total': generation_step_total_time,
+                'guidance_step_total': guidance_step_total_time,
+            }
+        
         if rtn_x_list:
             return x_t_packed, rtn
+        # Even when rtn_x_list=False, return timing if guide=True so it can be accessed
+        if guide:
+            return x_t_packed, {'timing': rtn['timing']}
         return x_t_packed
 
     def encode_dict_to_params(self, pred_dict):

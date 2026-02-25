@@ -155,15 +155,99 @@ def get_hand_meshes(seq, hand_wrapper: HandWrapper):
     return left_meshes, right_meshes
 
 
-def get_hotclip_split(split="test50obj"):
-    split_file = osp.join(data_dir, "sets", "split.json")
+def _get_dataset_config(ds=None, gt_file=None):
+    """
+    Get dataset-specific configuration based on dataset type.
+    
+    Args:
+        ds: Dataset type ('hotclip' or 'h2o'). If None, inferred from gt_file path.
+        gt_file: Path to ground truth file. Used to infer dataset type if ds is None.
+    
+    Returns:
+        dict with keys: 'data_dir', 'object_mesh_dir', 'split_file', 'lib', 'name'
+    """
+    if ds is None:
+        # Infer from gt_file path
+        if gt_file is None:
+            ds = "hotclip"  # Default
+        elif "/H2O/" in gt_file or "/h2o/" in gt_file.lower():
+            ds = "h2o"
+        else:
+            ds = "hotclip"
+    
+    if ds == "h2o":
+        # Infer data_root from gt_file if possible
+        if gt_file and "/H2O/" in gt_file:
+            data_root = osp.dirname(osp.dirname(gt_file))  # Go up from preprocess/ to H2O/
+        else:
+            data_root = "/move/u/yufeiy2/data/H2O"
+        
+        return {
+            "data_dir": data_root,
+            "object_mesh_dir": osp.join(data_root, "object"),
+            "split_file": osp.join(data_root, "sets", "splits.json"),
+            "lib": "h2o",
+            "name": "h2o",
+        }
+    else:  # hotclip
+        if gt_file and "/HOT3D-CLIP/" in gt_file:
+            data_root = osp.dirname(osp.dirname(gt_file))  # Go up from preprocess/ to HOT3D-CLIP/
+        else:
+            data_root = "/move/u/yufeiy2/data/HOT3D-CLIP"
+        
+        return {
+            "data_dir": data_root,
+            "object_mesh_dir": osp.join(data_root, "object_models_eval"),
+            "split_file": osp.join(data_root, "sets", "split.json"),
+            "lib": "hotclip",
+            "name": "hotclip",
+        }
+
+
+def get_dataset_split(split="test50obj", ds=None, gt_file=None, split_file=None):
+    """
+    Get dataset split sequences. Dataset-aware version of get_hotclip_split.
+    
+    Args:
+        split: Split name (e.g., 'test50obj', 'valmini')
+        ds: Dataset type ('hotclip' or 'h2o'). If None, inferred from gt_file.
+        gt_file: Path to ground truth file. Used to infer dataset type if ds is None.
+        split_file: Override split file path. If None, inferred from dataset config.
+    
+    Returns:
+        List of sequence IDs
+    """
+    if split_file is None:
+        config = _get_dataset_config(ds=ds, gt_file=gt_file)
+        split_file = config["split_file"]
+        actual_ds = config["name"]  # Get the actual dataset name from config
+    else:
+        # If split_file is provided, use provided ds or infer from gt_file
+        if ds is not None:
+            actual_ds = ds
+        else:
+            config = _get_dataset_config(ds=ds, gt_file=gt_file)
+            actual_ds = config["name"]
+    
     with open(split_file, "r") as f:
         split2sesq = json.load(f)
+    
+    if split not in split2sesq:
+        raise ValueError(f"Split '{split}' not found in {split_file}. Available splits: {list(split2sesq.keys())}")
+    
     seqs = split2sesq[split]
-    if "_" in seqs[0]:
+    
+    # For HOT3D-CLIP, handle seq_obj format (e.g., "001874_000007")
+    if actual_ds != "h2o" and seqs and "_" in seqs[0]:
         seqs = [seq.split("_")[0] for seq in seqs]
         seqs = list(set(seqs))
+    
     return seqs
+
+
+def get_hotclip_split(split="test50obj"):
+    """Legacy function for backward compatibility."""
+    return get_dataset_split(split=split, ds="hotclip")
 
 
 
@@ -176,9 +260,10 @@ def vis_hotclip(
     split="test50obj",
     skip_not_there=True,
     chunk_length=-1,
+    ds="hotclip",
 ):
 
-    seqs = get_hotclip_split(split)
+    seqs = get_dataset_split(split=split, ds=ds, gt_file=gt_file)
     if isinstance(pred_file, str):
         with open(pred_file, "rb") as f:
             pred_data = pickle.load(f)
@@ -228,6 +313,7 @@ def eval_hotclip_hoi(
     skip_not_there=True,
     chunk_length=-1,
     per_traj_align=True,
+    ds="hotclip",
     ):
     """
     Evaluate HOI by aligning predicted object poses with ground-truth poses
@@ -235,14 +321,17 @@ def eval_hotclip_hoi(
     """
     print("Evaluating HOI with hand-aligned object poses...")
 
-    seqs = get_hotclip_split(split)
+    config = _get_dataset_config(ds=ds, gt_file=gt_file)
+    seqs = get_dataset_split(split=split, ds=ds, gt_file=gt_file)
 
-    object_mesh_dir = osp.join(data_dir, "object_models_eval")
-    object_library = Pt3dVisualizer.setup_template(object_mesh_dir, lib="hotclip", load_mesh=True)
+    object_library = Pt3dVisualizer.setup_template(config["object_mesh_dir"], lib=config["lib"], load_mesh=True)
 
-    frame_subsplit_file = osp.join(data_dir, "sets", f"frame_subsplit_{split}.pkl")
-    with open(frame_subsplit_file, "rb") as f:
-        frame_subsplit = pickle.load(f)
+    frame_subsplit = None
+    if ds != "h2o":
+        frame_subsplit_file = osp.join(config["data_dir"], "sets", f"frame_subsplit_{split}.pkl")
+        if osp.exists(frame_subsplit_file):
+            with open(frame_subsplit_file, "rb") as f:
+                frame_subsplit = pickle.load(f)
 
     if isinstance(obj_pred_file, str):
         with open(obj_pred_file, "rb") as f:
@@ -437,19 +526,22 @@ def eval_hotclip_hoi(
         spec[0]: np.zeros(len(per_time_df), dtype=bool) for spec in subset_specs
     }
 
-    for row_idx, frame_name in enumerate(per_time_df["index"]):
-        if frame_name == "Mean":
-            continue
-        seq, obj_id, frame_str = frame_name.split("_")
-        frame_idx = int(frame_str)
-        seq_obj_key = f"{seq}_{obj_id}"
-        entry = frame_subsplit[seq_obj_key]
-        contact_flag = entry["contact"][frame_idx]
-        truncate_flag = entry["truncate"][frame_idx]
-        for subset_key, _, predicate in subset_specs:
-            if predicate(contact_flag, truncate_flag):
-                subset_masks[subset_key][row_idx] = True
+    if frame_subsplit is not None:
+        for row_idx, frame_name in enumerate(per_time_df["index"]):
+            if frame_name == "Mean":
+                continue
+            seq, obj_id, frame_str = frame_name.split("_")
+            frame_idx = int(frame_str)
+            seq_obj_key = f"{seq}_{obj_id}"
+            if seq_obj_key in frame_subsplit:
+                entry = frame_subsplit[seq_obj_key]
+                contact_flag = entry["contact"][frame_idx]
+                truncate_flag = entry["truncate"][frame_idx]
+                for subset_key, _, predicate in subset_specs:
+                    if predicate(contact_flag, truncate_flag):
+                        subset_masks[subset_key][row_idx] = True
 
+    # Always add subset columns to dataframe (even if frame_subsplit is None for H2O)
     for subset_key, _, _ in subset_specs:
         per_time_df[subset_key] = subset_masks[subset_key]
 
@@ -506,6 +598,7 @@ def eval_hotclip_pose6d(
     chunk_length=-1,
     aligned=False,
     align_rt=False,
+    ds="hotclip",
 ):
     """
     Evaluate object pose using ADD, ADI, APD metrics.
@@ -517,18 +610,22 @@ def eval_hotclip_pose6d(
         split: Dataset split
         skip_not_there: Skip sequences not in pred/gt
         chunk_length: Chunk length (-1 for full sequence)
+        ds: Dataset type ('hotclip' or 'h2o')
     """
     print("Evaluating object pose using ADD, ADI, APD metrics...")
 
-    seqs = get_hotclip_split(split)
+    config = _get_dataset_config(ds=ds, gt_file=gt_file)
+    seqs = get_dataset_split(split=split, ds=ds, gt_file=gt_file)
     
     # Load mesh library
-    object_mesh_dir = osp.join(data_dir, "object_models_eval")
-    object_library = Pt3dVisualizer.setup_template(object_mesh_dir, lib="hotclip", load_mesh=True)
+    object_library = Pt3dVisualizer.setup_template(config["object_mesh_dir"], lib=config["lib"], load_mesh=True)
     
-    frame_subsplit_file = osp.join(data_dir, "sets", f"frame_subsplit_{split}.pkl")
-    with open(frame_subsplit_file, "rb") as f:
-        frame_subsplit = pickle.load(f)
+    frame_subsplit = None
+    if ds != "h2o":
+        frame_subsplit_file = osp.join(config["data_dir"], "sets", f"frame_subsplit_{split}.pkl")
+        if osp.exists(frame_subsplit_file):
+            with open(frame_subsplit_file, "rb") as f:
+                frame_subsplit = pickle.load(f)
 
     if isinstance(pred_file, str):
         with open(pred_file, "rb") as f:
@@ -605,6 +702,17 @@ def eval_hotclip_pose6d(
             # Create mesh list for each frame (same mesh for all frames)
             T = pred_wTo.shape[0]
 
+            if align_rt:
+                # do a PER-TRAJECTORY alignment: rigid transform to align the predicted and ground truth, only apply for baseline to give them advantage
+                gt_obj = mesh_utils.apply_transform(mesh_obj.verts_padded(), gt_wTo)
+                pred_obj = mesh_utils.apply_transform(mesh_obj.verts_padded(), pred_wTo)  # (T, P, 3)
+                T = gt_obj.shape[0]
+                _, r_align, t_align = align_pcl(gt_obj.reshape(-1, 3), pred_obj.reshape(-1, 3), fixed_scale=True)
+                align_mat = torch.eye(4, device=pred_wTo.device, dtype=pred_wTo.dtype)
+                align_mat[:3, :3] = r_align
+                align_mat[:3, 3] = t_align
+                pred_wTo = torch.matmul(align_mat.unsqueeze(0), pred_wTo)
+
             metrics = eval_pose(
                 gt_wTo,
                 pred_wTo,
@@ -670,19 +778,22 @@ def eval_hotclip_pose6d(
         spec[0]: np.zeros(len(per_time_df), dtype=bool) for spec in subset_specs
     }
 
-    for row_idx, frame_name in enumerate(per_time_df["index"]):
-        if frame_name == "Mean":
-            continue
-        seq, obj_id, frame_str = frame_name.split("_")
-        frame_idx = int(frame_str)
-        seq_obj_key = f"{seq}_{obj_id}"
-        entry = frame_subsplit[seq_obj_key]
-        contact_flag = entry["contact"][frame_idx]
-        truncate_flag = entry["truncate"][frame_idx]
-        for subset_key, _, predicate in subset_specs:
-            if predicate(contact_flag, truncate_flag):
-                subset_masks[subset_key][row_idx] = True
+    if frame_subsplit is not None:
+        for row_idx, frame_name in enumerate(per_time_df["index"]):
+            if frame_name == "Mean":
+                continue
+            seq, obj_id, frame_str = frame_name.split("_")
+            frame_idx = int(frame_str)
+            seq_obj_key = f"{seq}_{obj_id}"
+            if seq_obj_key in frame_subsplit:
+                entry = frame_subsplit[seq_obj_key]
+                contact_flag = entry["contact"][frame_idx]
+                truncate_flag = entry["truncate"][frame_idx]
+                for subset_key, _, predicate in subset_specs:
+                    if predicate(contact_flag, truncate_flag):
+                        subset_masks[subset_key][row_idx] = True
 
+    # Always add subset columns to dataframe (even if frame_subsplit is None for H2O)
     for subset_key, _, _ in subset_specs:
         per_time_df[subset_key] = subset_masks[subset_key]
 
@@ -740,8 +851,9 @@ def eval_hotclip_joints(
     skip_not_there=True,
     chunk_length=-1,
     force_fk=True,
+    ds="hotclip",
 ):
-    seqs = get_hotclip_split(split)
+    seqs = get_dataset_split(split=split, ds=ds, gt_file=gt_file)
     device = "cuda:0"
 
     hand_wrapper = HandWrapper(mano_model_path).to(device)
@@ -766,7 +878,7 @@ def eval_hotclip_joints(
 
         left_gt, right_gt = get_hand_joints(gt_seq, hand_wrapper, force_fk=force_fk)
         left_pred, right_pred = get_hand_joints(pred_seq, hand_wrapper, force_fk=force_fk   )  # (T, J, 3)
-        print("left pred", left_pred.device, left_gt.device)
+
         left_pred = left_pred.to(device)
         right_pred = right_pred.to(device)
         left_gt = left_gt.to(device)

@@ -23,13 +23,19 @@ class Pt3dVisualizer:
         enable_visualization=True,
         mano_models_dir="data/mano_models",
         object_mesh_dir="data/object_meshes",
+        lib="hotclip",
+        dataset_name=None,
     ):
         self.exp_name = exp_name
         self.save_dir = Path(save_dir) / "log"
         self.enable_visualization = enable_visualization
         self.mano_models_dir = Path(mano_models_dir)
         self.object_mesh_dir = Path(object_mesh_dir)
-        self.object_cache = self.setup_template(self.object_mesh_dir)
+        self.lib = lib
+        self.dataset_name = dataset_name if dataset_name is not None else lib
+        # H2O uses 720x1080; HOT3D-CLIP uses 1408x1408. Use (360, 540) for h2o, (360, 360) otherwise.
+        self.render_size = (360, 540) if self.dataset_name == "h2o" else (360, 360)
+        self.object_cache = self.setup_template(self.object_mesh_dir, lib=self.lib)
 
     @staticmethod
     def setup_template(object_mesh_dir, lib="hotclip", load_mesh=True):
@@ -55,6 +61,23 @@ class Pt3dVisualizer:
                     mesh = mesh_file
                 object_cache[f"{obj_id:06d}"] = mesh
                 object_cache[obj2uid[obj_id]] = object_cache[f"{obj_id:06d}"]
+        elif lib == "h2o":
+            # H2O format: object_mesh_dir/ has one subdir per object (e.g. book/, cappuccino/, spray/)
+            # each with .obj (and .mtl, .png). UID = subdir name.
+            object_mesh_dir = Path(object_mesh_dir) if not isinstance(object_mesh_dir, Path) else object_mesh_dir
+            for subdir in sorted(object_mesh_dir.iterdir()):
+                if not subdir.is_dir():
+                    continue
+                uid = subdir.name
+                obj_files = list(subdir.glob("*.obj"))
+                if not obj_files:
+                    continue
+                mesh_file = obj_files[0]
+                if load_mesh:
+                    mesh = mesh_utils.load_mesh(str(mesh_file))
+                else:
+                    mesh = str(mesh_file)
+                object_cache[uid] = mesh
         else:
             raise ValueError(f"Invalid library: {lib}")
         return object_cache
@@ -114,6 +137,16 @@ class Pt3dVisualizer:
             wScene = mesh_utils.join_scene([wScene, coord])
         return wScene
 
+    @staticmethod
+    def _out_size_from_intr(intr_pix, max_side=360):
+        """Compute aspect-preserving out_size (H, W) from intrinsics. Supports H2O (720x1080) and HOT3D-CLIP (1408x1408)."""
+        H = (intr_pix[..., 0, 2] * 2).item()
+        W = (intr_pix[..., 1, 2] * 2).item()
+        scale = max_side / max(float(H), float(W), 1.0)
+        h_out = int(round(H * scale))
+        w_out = int(round(W * scale))
+        return (h_out, w_out)
+
     def log_hoi_step_from_cam_side(
         self,
         left_hand_meshes,
@@ -133,7 +166,8 @@ class Pt3dVisualizer:
         intr = intr_pix.clone()[None].repeat(B, 1, 1)
         H = (intr_pix[..., 0, 2] * 2).item()
         W = (intr_pix[..., 1, 2] * 2).item()
-        intr =mesh_utils.intr_from_screen_to_ndc(intr, W, H)
+        intr = mesh_utils.intr_from_screen_to_ndc(intr, W, H)
+        out_size = self._out_size_from_intr(intr_pix, max_side=360)
 
         wScene = self.get_scene(
             left_hand_meshes, right_hand_meshes, wTo, oObj, contact, device, coord=False,
@@ -141,7 +175,7 @@ class Pt3dVisualizer:
         fxfy, pxpy = mesh_utils.get_fxfy_pxpy(intr)
         camera = PerspectiveCameras(fxfy, pxpy, device=device)
         cScene = mesh_utils.apply_transform(wScene, geom_utils.inverse_rt_v2(geom_utils.se3_to_matrix_v2(wTc)))
-        image_cam = mesh_utils.render_mesh(cScene, camera, out_size=360)  # (T, 3, H, W)
+        image_cam = mesh_utils.render_mesh(cScene, camera, out_size=out_size)  # (T, 3, H, W)
 
         nTw = mesh_utils.get_nTw(wScene.verts_packed()[None], new_scale=1.2)
         print("render wScene", wScene.verts_padded().shape, nTw.shape)
@@ -149,7 +183,7 @@ class Pt3dVisualizer:
         coord = plot_utils.create_coord(device, len(wScene), size=0.2)
         wScene = mesh_utils.join_scene([wScene, coord])
 
-        image_side = render_scene_from_azel(wScene, nTw, az=160, el=5, out_size=360)
+        image_side = render_scene_from_azel(wScene, nTw, az=160, el=5, out_size=out_size)
 
         image_all = torch.cat([image_cam["image"], image_side["image"]], dim=-1) 
         if save_to_file:
@@ -183,7 +217,8 @@ class Pt3dVisualizer:
         H = (intr_pix[..., 0, 2] * 2).item()
         W = (intr_pix[..., 1, 2] * 2).item()
         print(H, W)
-        intr =mesh_utils.intr_from_screen_to_ndc(intr, W, H)
+        intr = mesh_utils.intr_from_screen_to_ndc(intr, W, H)
+        out_size = self._out_size_from_intr(intr_pix, max_side=360)
 
         wScene = self.get_scene(
             left_hand_meshes, right_hand_meshes, wTo, oObj, contact, device, coord=False,
@@ -192,7 +227,7 @@ class Pt3dVisualizer:
         print(fxfy, pxpy)
         camera = PerspectiveCameras(fxfy, pxpy, device=device)
         cScene = mesh_utils.apply_transform(wScene, geom_utils.inverse_rt_v2(geom_utils.se3_to_matrix_v2(wTc)))
-        image = mesh_utils.render_mesh(cScene, camera, out_size=360)  # (T, 3, H, W)
+        image = mesh_utils.render_mesh(cScene, camera, out_size=out_size)  # (T, 3, H, W)
 
         image_list = image["image"]
         if save_to_file:
@@ -229,7 +264,7 @@ class Pt3dVisualizer:
         nTw = mesh_utils.get_nTw(wScene.verts_packed()[None], new_scale=1.2)
         print("render wScene", wScene.verts_padded().shape, nTw.shape)
 
-        image_list = render_scene_from_azel(wScene, nTw, az=160, el=5, out_size=360)
+        image_list = render_scene_from_azel(wScene, nTw, az=160, el=5, out_size=self.render_size)
 
         image_list = image_list["image"]  # (T, 3, H, W)
 
@@ -321,7 +356,7 @@ class Pt3dVisualizer:
         coord = plot_utils.create_coord(device, T, size=0.2)
         wScene = mesh_utils.join_scene([wScene, coord])
 
-        image_list = render_scene_from_azel(wScene, nTw, az=160, el=5, out_size=360)
+        image_list = render_scene_from_azel(wScene, nTw, az=160, el=5, out_size=self.render_size)
         print("render done!")
 
         image_list = image_list["image"]

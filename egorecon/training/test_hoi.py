@@ -6,6 +6,7 @@ from copy import deepcopy
 from glob import glob
 from pathlib import Path
 import json
+import time
 
 import hydra
 import imageio
@@ -19,12 +20,17 @@ from pytorch3d.structures import Meshes
 from tqdm import tqdm
 from eval.eval_hoi import eval_hotclip_pose6d, eval_hotclip_joints, eval_hotclip_hoi
 from ..manip.data import build_dataloader
+from ..manip.data.hand2obj_w_geom_motion import _get_image_dir_path
 from ..manip.model import build_model, fncmano_jax
 from ..manip.model.guidance_optimizer_hoi_jax import (
     do_guidance_optimization, JaxGuidanceParams
 )
 from ..manip.model.transformer_hand_to_object_diffusion_model import (
     CondGaussianDiffusion,
+)
+from ..manip.model.collision_optimizer import (
+    CollisionOptimizer,
+    generate_sdf_from_mesh,
 )
 from ..utils.motion_repr import HandWrapper
 from ..visualization.pt3d_visualizer import Pt3dVisualizer
@@ -34,6 +40,19 @@ from .trainer_hoi import (
 )
 
 device = torch.device("cuda:0")
+
+
+def _pt3d_viz_dataset_kwargs(opt):
+    """Return Pt3dVisualizer kwargs from testdata (lib, dataset_name, object_mesh_dir) for H2O etc."""
+    out = {}
+    if not hasattr(opt, "testdata"):
+        return out
+    td = opt.testdata
+    out["lib"] = td.name
+    out["dataset_name"] = td.name
+    if OmegaConf.select(td, "object_mesh_dir") is not None:
+        out["object_mesh_dir"] = str(td.object_mesh_dir)
+    return out
 
 
 def build_model_from_ckpt(opt):
@@ -51,14 +70,29 @@ def build_model_from_ckpt(opt):
 def extract_hoi(
     demo_id,
     fname,
+    data_cfg=None,
 ):
-    hot3d_dir = f"data/HOT3D-CLIP/extract_images-rot90/clip-{demo_id}"
-    image_paths = glob(osp.join(hot3d_dir, "*.jpg"))
-    print(f"query {osp.join(hot3d_dir, '*.jpg')}, found {len(image_paths)} images")
+    if data_cfg is None:
+        # Default to HOT3D-CLIP format for backward compatibility
+        image_dir = f"data/HOT3D-CLIP/extract_images-rot90/clip-{demo_id}"
+        target_size = (360, 360)
+    else:
+        image_dir = _get_image_dir_path(data_cfg, demo_id)
+        # Handle different image dimensions based on dataset
+        dataset_name = data_cfg.name
+        if dataset_name == "h2o":
+            # H2O: 720x1080 -> maintain aspect ratio (2:3) -> (360, 540)
+            target_size = (360, 540)
+        else:
+            # HOT3D-CLIP: 1408x1408 square -> (360, 360)
+            target_size = (360, 360)
+    
+    image_paths = glob(osp.join(image_dir, "*.*g"))
+    print(f"query {osp.join(image_dir, '*.*g')}, found {len(image_paths)} images")
     image_paths = sorted(image_paths)
     images = [Image.open(image_path) for image_path in image_paths]
     images = [image.convert("RGB") for image in images]
-    images = [image.resize((360, 360)) for image in images]
+    images = [image.resize(target_size) for image in images]
     os.makedirs(osp.dirname(fname), exist_ok=True)
     imageio.mimwrite(fname, images, fps=30)
 
@@ -105,12 +139,14 @@ def get_pred_obs_from_fp(sample, model_cfg):
 
 def test_fp(dl, opt, model_cfg):
     hand_wrapper = HandWrapper(opt.paths.mano_dir).to(device)
-    viz_off = Pt3dVisualizer(
-        exp_name=opt.expname,
-        save_dir=osp.join(opt.exp_dir, opt.test_folder),
-        mano_models_dir=opt.paths.mano_dir,
-        object_mesh_dir=opt.paths.object_mesh_dir,
-    )
+    viz_kw = {
+        "exp_name": opt.expname,
+        "save_dir": osp.join(opt.exp_dir, opt.test_folder),
+        "mano_models_dir": opt.paths.mano_dir,
+        "object_mesh_dir": opt.paths.object_mesh_dir,
+    }
+    viz_kw.update(_pt3d_viz_dataset_kwargs(opt))
+    viz_off = Pt3dVisualizer(**viz_kw)
     left_mano_model = fncmano_jax.MANOModel.load(Path("assets/mano"), side="left")
     right_mano_model = fncmano_jax.MANOModel.load(Path("assets/mano"), side="right")
 
@@ -169,7 +205,7 @@ def test_fp(dl, opt, model_cfg):
         fname = osp.join(
             model_cfg.exp_dir, opt.test_folder, "log", f"{index}_input.mp4"
         )
-        extract_hoi(sample["demo_id"][0], fname)
+        extract_hoi(sample["demo_id"][0], fname, data_cfg=opt.testdata)
 
         post_dict, debug_info = do_guidance_optimization(
             pred_dict=pred_dict,
@@ -227,12 +263,14 @@ def get_info_str(info, B, T):
 
 def test_guide_hand(diffusion_model: CondGaussianDiffusion, dl, opt, skip=False):
     model_cfg = diffusion_model.opt
-    viz_off = Pt3dVisualizer(
-        exp_name=opt.expname,
-        save_dir=osp.join(model_cfg.exp_dir, opt.test_folder),
-        mano_models_dir=opt.paths.mano_dir,
-        object_mesh_dir=opt.paths.object_mesh_dir,
-    )
+    viz_kw = {
+        "exp_name": opt.expname,
+        "save_dir": osp.join(model_cfg.exp_dir, opt.test_folder),
+        "mano_models_dir": opt.paths.mano_dir,
+        "object_mesh_dir": opt.paths.object_mesh_dir,
+    }
+    viz_kw.update(_pt3d_viz_dataset_kwargs(opt))
+    viz_off = Pt3dVisualizer(**viz_kw)
 
     for b, batch in enumerate(tqdm(dl)):
         if opt.test_num > 0 and b >= opt.test_num:
@@ -369,18 +407,30 @@ def guide_hand_one_sample(diffusion_model: CondGaussianDiffusion, opt, viz_off, 
 @torch.no_grad()
 def test_guided_generation(diffusion_model: CondGaussianDiffusion, dl, opt, skip=False):
     model_cfg = diffusion_model.opt
-    viz_off = Pt3dVisualizer(
-        exp_name=opt.expname,
-        save_dir=osp.join(model_cfg.exp_dir, opt.test_folder),
-        mano_models_dir=opt.paths.mano_dir,
-        object_mesh_dir=opt.paths.object_mesh_dir,
-    )
+    viz_kw = {
+        "exp_name": opt.expname,
+        "save_dir": osp.join(model_cfg.exp_dir, opt.test_folder),
+        "mano_models_dir": opt.paths.mano_dir,
+        "object_mesh_dir": opt.paths.object_mesh_dir,
+    }
+    viz_kw.update(_pt3d_viz_dataset_kwargs(opt))
+    viz_off = Pt3dVisualizer(**viz_kw)
+
+    # Timing accumulators
+    timing_stats = {
+        'sample_raw_total': [],
+        'generation_step_total': [],
+        'guidance_step_total': [],
+        'post_guidance_total': [],
+        'num_samples': 0,
+    }
 
     # add guidance
-    for b, batch in enumerate(tqdm(dl)):
-        if opt.test_num > 0 and b >= opt.test_num:
+    for batch_idx, batch in enumerate(tqdm(dl)):
+        if opt.test_num > 0 and batch_idx >= opt.test_num:
             break
         b = batch["ind"][0]
+        is_first_example = (batch_idx == 0)
         # list of example 001890_000030, 002858_000011, 001874_000007
         # if batch["demo_id"][0] not in ["001890", "002858", "001874"] or batch["object_id"][0] not in ["000030", "000011", "000007"]:
         #     continue
@@ -412,7 +462,7 @@ def test_guided_generation(diffusion_model: CondGaussianDiffusion, dl, opt, skip
         fname = osp.join(
             model_cfg.exp_dir, opt.test_folder, "log", f"{index}_input.mp4"
         )
-        extract_hoi(sample["demo_id"][0], fname)
+        extract_hoi(sample["demo_id"][0], fname, data_cfg=opt.testdata)
 
         # visualize gt
         gt = diffusion_model.decode_dict(
@@ -462,6 +512,8 @@ def test_guided_generation(diffusion_model: CondGaussianDiffusion, dl, opt, skip
             )
 
         if opt.inner_guidance:
+            # Time the entire sample_raw call (skip timing for first example due to initialization)
+            sample_raw_start = time.time()
             guided_object_pred_raw, info = diffusion_model.sample_raw(
                 torch.randn_like(sample["target"]),
                 sample["condition"],
@@ -472,6 +524,17 @@ def test_guided_generation(diffusion_model: CondGaussianDiffusion, dl, opt, skip
                 hand_raw=sample["hand_raw"],
                 rtn_x_list=True,
             )
+            sample_raw_total_time = time.time() - sample_raw_start
+            if not is_first_example:
+                timing_stats['sample_raw_total'].append(sample_raw_total_time)
+            
+            # Extract timing from info if available (skip for first example)
+            if not is_first_example and 'timing' in info:
+                timing_info = info['timing']
+                if 'generation_step_total' in timing_info:
+                    timing_stats['generation_step_total'].append(timing_info['generation_step_total'])
+                if 'guidance_step_total' in timing_info:
+                    timing_stats['guidance_step_total'].append(timing_info['guidance_step_total'])
             save_prediction(
                 diffusion_model.decode_dict(guided_object_pred_raw),
                 index,
@@ -527,6 +590,8 @@ def test_guided_generation(diffusion_model: CondGaussianDiffusion, dl, opt, skip
             )
             post_params = JaxGuidanceParams(**model_cfg.post)
 
+            # Time post guidance (skip timing for first example due to initialization)
+            post_guidance_start = time.time()
             post_pred_dict, debug_info = do_guidance_optimization(
                 pred_dict=diffusion_model.decode_dict(guided_object_pred_raw),
                 obs=obs,
@@ -537,6 +602,9 @@ def test_guided_generation(diffusion_model: CondGaussianDiffusion, dl, opt, skip
                 verbose=True,
                 guidance_params=post_params,
             )
+            post_guidance_total_time = time.time() - post_guidance_start
+            if not is_first_example:
+                timing_stats['post_guidance_total'].append(post_guidance_total_time)
             info_per_time = get_info_str(debug_info, B, T)
             post_object_pred_raw = diffusion_model.encode_dict_to_params(post_pred_dict)
             pred_dict = diffusion_model.decode_dict(post_object_pred_raw)
@@ -558,6 +626,33 @@ def test_guided_generation(diffusion_model: CondGaussianDiffusion, dl, opt, skip
                 osp.join(model_cfg.exp_dir, opt.test_folder, "post", f"{index}.pkl"),
                 wTc=sample["wTc"][0],
             )
+        
+        # Increment sample count for each processed sample (only if inner_guidance was run, skip first example)
+        if opt.inner_guidance and not is_first_example:
+            timing_stats['num_samples'] += 1
+
+    # Print timing statistics
+    print("\n" + "="*80)
+    print("TIMING STATISTICS (Average over all test samples, first example excluded due to initialization)")
+    print("="*80)
+    
+    if timing_stats['sample_raw_total']:
+        avg_sample_raw = sum(timing_stats['sample_raw_total']) / len(timing_stats['sample_raw_total'])
+        print(f"1. sample_raw() total: {avg_sample_raw:.4f} seconds (avg over {len(timing_stats['sample_raw_total'])} samples)")
+    
+    if timing_stats['generation_step_total']:
+        avg_gen_step = sum(timing_stats['generation_step_total']) / len(timing_stats['generation_step_total'])
+        print(f"   1.1 inner_guidance:generation_step (forward diffusion): {avg_gen_step:.4f} seconds")
+    
+    if timing_stats['guidance_step_total']:
+        avg_guide_step = sum(timing_stats['guidance_step_total']) / len(timing_stats['guidance_step_total'])
+        print(f"   1.2 inner_guidance:guidance_step (guide_jax): {avg_guide_step:.4f} seconds")
+    
+    if timing_stats['post_guidance_total']:
+        avg_post_guide = sum(timing_stats['post_guidance_total']) / len(timing_stats['post_guidance_total'])
+        print(f"2. post_guidance: {avg_post_guide:.4f} seconds (avg over {len(timing_stats['post_guidance_total'])} samples)")
+    
+    print("="*80 + "\n")
 
 
 def save_prediction(pred_dict, index, fname, wTc):
@@ -573,18 +668,239 @@ def save_prediction(pred_dict, index, fname, wTc):
     ]:
         value = pred_dict.get(key, None)
         if value is not None:
-            to_save[key] = value.detach().cpu().numpy()
+            if isinstance(value, torch.Tensor):
+                to_save[key] = value.detach().cpu().numpy()
+            else:
+                to_save[key] = value
     to_save["index"] = index
-    to_save["wTc"] = wTc.detach().cpu().numpy()  # GT
+    if isinstance(wTc, torch.Tensor):
+        to_save["wTc"] = wTc.detach().cpu().numpy()  # GT
+    else:
+        to_save["wTc"] = wTc
 
     with open(fname, "wb") as f:
         pickle.dump(to_save, f)
     print(f"Saved to {fname}")
 
 
+def test_collision_optimization(diffusion_model: CondGaussianDiffusion, dl, opt, skip=False):
+    """
+    Test collision optimization mode: loads saved predictions from post/ directory,
+    optimizes wTo and hand parameters to reduce penetration and encourage contact,
+    then saves to collision/ directory.
+    """
+    model_cfg = diffusion_model.opt
+    viz_kw = {
+        "exp_name": opt.expname,
+        "save_dir": osp.join(model_cfg.exp_dir, opt.test_folder),
+        "mano_models_dir": opt.paths.mano_dir,
+        "object_mesh_dir": opt.paths.object_mesh_dir,
+    }
+    viz_kw.update(_pt3d_viz_dataset_kwargs(opt))
+    viz_off = Pt3dVisualizer(**viz_kw)
+    
+    hand_wrapper = HandWrapper(opt.paths.mano_dir).to(device)
+    
+    # Get collision optimization config
+    collision_cfg = opt.get("collision", {})
+    optimize_target = collision_cfg.get("optimize_target", "wto_and_hands")
+    penetration_weight = collision_cfg.get("penetration_weight", 1.0)
+    contact_weight = collision_cfg.get("contact_weight", 1.0)
+    regularization_weight = collision_cfg.get("regularization_weight", 0.1)
+    temporal_weight = collision_cfg.get("temporal_weight", 0.0)
+    use_contact_zone = collision_cfg.get("use_contact_zone", False)
+    max_iters = collision_cfg.get("max_iters", 30)
+    lr = collision_cfg.get("lr", 1e-3)
+    sdf_voxel_resolution = collision_cfg.get("sdf_voxel_resolution", 64)
+    sdf_cache_dir = collision_cfg.get("sdf_cache_dir", None)
+    sdf_scale = collision_cfg.get("sdf_scale", 1.2)
+    
+    # Iterate through dataloader (same pattern as test_guided_generation)
+    for b, batch in enumerate(tqdm(dl)):
+        if opt.test_num > 0 and b >= opt.test_num:
+            break
+        
+        
+        index = f"{batch['demo_id'][0]}_{batch['object_id'][0]}"
+        if index != '001882_000030':
+            continue
+        B, T = batch["condition"].shape[:2]
+        
+        # Load saved predictions from post/ directory
+        post_file = osp.join(model_cfg.exp_dir, opt.test_folder, "post", f"{index}.pkl")
+        collision_file = osp.join(model_cfg.exp_dir, opt.test_folder, "collision", f"{index}.pkl")
+        
+        if skip and osp.exists(collision_file):
+            continue
+        
+        if not osp.exists(post_file):
+            print(f"Post file not found: {post_file}, skipping...")
+            continue
+        
+        # Load saved predictions
+        with open(post_file, "rb") as f:
+            pred_dict = pickle.load(f)
+        
+        # Convert to torch tensors
+        wTo_init = torch.from_numpy(np.array(pred_dict["wTo"])).to(device)  # (T, 9) or (T, 7)
+        left_hand_params_init = torch.from_numpy(np.array(pred_dict["left_hand_params"])).to(device)  # (T, 48)
+        right_hand_params_init = torch.from_numpy(np.array(pred_dict["right_hand_params"])).to(device)  # (T, 48)
+        contact = torch.from_numpy(np.array(pred_dict["contact"])).to(device)  # (T, 2)
+        wTc_np = np.array(pred_dict["wTc"])
+        if wTc_np.ndim == 3:
+            wTc = torch.from_numpy(wTc_np[0]).to(device)  # Take first frame if batched
+        else:
+            wTc = torch.from_numpy(wTc_np).to(device)
+        
+        # Remove batch dimension if present
+        if wTo_init.dim() == 3 and wTo_init.shape[0] == 1:
+            wTo_init = wTo_init[0]
+            left_hand_params_init = left_hand_params_init[0]
+            right_hand_params_init = right_hand_params_init[0]
+            contact = contact[0]
+        
+        # Get object mesh from batch (original mesh, used for optimization)
+        sample = batch = model_utils.to_cuda(batch)
+        obj_mesh = sample["newMesh"]  # Meshes object (original, not watertight)
+        obj_points = sample["newPoints"][0]  # (P, 3) object points in local frame
+        
+        # Load watertight mesh for SDF generation only
+        object_id = batch["object_id"][0]  # e.g., "000017" or "book"
+        dataset_name = getattr(opt.testdata, "name", "hotclip")
+        
+        # Get original object_mesh_dir and construct watertight directory path
+        original_mesh_dir = opt.paths.object_mesh_dir
+        if dataset_name == "h2o":
+            # H2O: object_mesh_dir is like "data/H2O/object", watertight is "data/H2O/object_watertight"
+            watertight_mesh_dir = original_mesh_dir.rstrip("/") + "_watertight"
+            # H2O format: subdirectory per object
+            watertight_mesh_path = osp.join(watertight_mesh_dir, object_id, "*.obj")
+            obj_files = glob(watertight_mesh_path)
+            if not obj_files:
+                print(f"Watertight mesh not found: {watertight_mesh_path}, skipping...")
+                continue
+            watertight_mesh_path = obj_files[0]
+        else:
+            # hotclip: object_mesh_dir is like "data/HOT3D-CLIP/object_models_eval", 
+            # watertight is "data/HOT3D-CLIP/object_models_eval_watertight"
+            # Replace "object_models_eval" with "object_models_eval_watertight"
+            if "object_models_eval" in original_mesh_dir:
+                watertight_mesh_dir = original_mesh_dir.replace("object_models_eval", "object_models_eval_watertight")
+            else:
+                watertight_mesh_dir = original_mesh_dir.rstrip("/") + "_watertight"
+            # hotclip format: obj_{object_id}.glb
+            watertight_mesh_path = osp.join(watertight_mesh_dir, f"obj_{object_id}.glb")
+            if not osp.exists(watertight_mesh_path):
+                print(f"Watertight mesh not found: {watertight_mesh_path}, skipping...")
+                continue
+
+        # Generate SDF from watertight mesh
+        cache_path = None
+        if sdf_cache_dir is not None:
+            os.makedirs(sdf_cache_dir, exist_ok=True)
+            cache_path = osp.join(sdf_cache_dir, f"{index}_sdf.npy")
+        
+        obj_sdf = generate_sdf_from_mesh(
+            watertight_mesh_path=watertight_mesh_path,
+            voxel_resolution=sdf_voxel_resolution,
+            cache_path=cache_path,
+            scale=sdf_scale,
+            device=device,
+        )
+        
+        # Initialize collision optimizer
+        optimizer = CollisionOptimizer(
+            hand_wrapper=hand_wrapper,
+            obj_mesh=obj_mesh,
+            obj_sdf=obj_sdf,
+            obj_points=obj_points,
+            optimize_target=optimize_target,
+            penetration_weight=penetration_weight,
+            contact_weight=contact_weight,
+            regularization_weight=regularization_weight,
+            temporal_weight=temporal_weight,
+            max_iters=max_iters,
+            lr=lr,
+            device=device,
+            use_contact_zone=use_contact_zone,
+            mano_dir=opt.paths.mano_dir,
+        )
+        
+        # Run optimization
+        print(f"Optimizing {index}...")
+        optimized_dict = optimizer.optimize(
+            wTo_init=wTo_init,
+            left_hand_params_init=left_hand_params_init,
+            right_hand_params_init=right_hand_params_init,
+            contact=contact,
+            debug_save_path=collision_file.replace(".pkl", "_debug.pkl"),
+            mano_dir=opt.paths.mano_dir,
+        )
+        
+        # Add contact (unchanged) and prepare for saving
+        optimized_dict["contact"] = contact
+        optimized_dict["index"] = index
+        
+        # Save optimized results
+        save_prediction(
+            optimized_dict,
+            index,
+            collision_file,
+            wTc=wTc,
+        )
+        
+        # Visualization
+        if opt.vis_x:
+            # Decode hand meshes for visualization
+            verts, faces, joints = hand_wrapper.hand_para2verts_faces_joints(
+                optimized_dict["left_hand_params"], side="left"
+            )
+            left_hand_meshes = Meshes(verts=verts, faces=faces).to(device)
+            verts, faces, joints = hand_wrapper.hand_para2verts_faces_joints(
+                optimized_dict["right_hand_params"], side="right"
+            )
+            right_hand_meshes = Meshes(verts=verts, faces=faces).to(device)
+            hand_meshes = [left_hand_meshes, right_hand_meshes]
+            
+            # Prepare output dict for visualization
+            vis_dict = {
+                "wTo": optimized_dict["wTo"][None],  # Add batch dimension
+                "left_hand_params": optimized_dict["left_hand_params"][None],
+                "right_hand_params": optimized_dict["right_hand_params"][None],
+                "contact": optimized_dict["contact"][None],
+                "newMesh": obj_mesh,
+            }
+            
+            # Get camera intrinsics and pose
+            camera_intr = sample["intr"][0] if "intr" in sample else sample.get("intr_pix", None)
+            if camera_intr is None:
+                print(f"Warning: No camera intrinsics found for {index}, skipping visualization")
+            else:
+                # wTc might be (T, 4, 4) or (4, 4), take first frame if needed
+                if wTc.dim() == 3:
+                    wTc_vis = wTc[0]
+                else:
+                    wTc_vis = wTc
+                
+                vis_one_from_cam_side(
+                    diffusion_model,
+                    viz_off,
+                    model_cfg,
+                    step=0,
+                    output=vis_dict,
+                    camera={"intr": camera_intr, "wTc": wTc_vis},
+                    name=f"{index}_collision",
+                    hand_meshes=hand_meshes,
+                )
+
+
 def aggregate_prediction(opt):
     if opt.dir is None:
-        save_dir = osp.join(opt.exp_dir, opt.test_folder, "post")
+        # Use collision/ directory if test_mode is 'collision', otherwise use post/
+        if opt.get("test_mode") == "collision":
+            save_dir = osp.join(opt.exp_dir, opt.test_folder, "collision")
+        else:
+            save_dir = osp.join(opt.exp_dir, opt.test_folder, "post")
     else:
         save_dir = opt.dir
 
@@ -592,11 +908,16 @@ def aggregate_prediction(opt):
         split_dict = json.load(f)
     seq_obj_list = split_dict[opt.testdata.testsplit]
 
-    pred_list = [
-        osp.join(save_dir, f"{seq_obj}.pkl")
-        for seq_obj in seq_obj_list
-        if osp.exists(osp.join(save_dir, f"{seq_obj}.pkl"))
-    ]
+    if opt.testdata.name == "h2o":
+        pred_list = []
+        for seq_obj in seq_obj_list:
+            pred_list += glob(osp.join(save_dir, f"{seq_obj}*.pkl"))
+    else:
+        pred_list = [
+            osp.join(save_dir, f"{seq_obj}.pkl")
+            for seq_obj in seq_obj_list
+            if osp.exists(osp.join(save_dir, f"{seq_obj}.pkl"))
+        ]
     # for hand, ignore object id
     seq_dict = {}
     # for object evaluation, save with object id
@@ -606,8 +927,8 @@ def aggregate_prediction(opt):
         with open(pred_file, "rb") as f:
             pred_dict = pickle.load(f)
         index = pred_dict["index"]
-        seq = index.split("_")[0]
-        obj_id = index.split("_")[1]
+        seq = "_".join(index.split("_")[:-1])
+        obj_id = index.split("_")[-1]
 
         for k, v in pred_dict.items():
             if isinstance(v, np.ndarray) and v.shape[0] == 1:
@@ -656,6 +977,7 @@ def set_test_cfg(opt, model_cfg):
 
     model_cfg.inner = opt.inner
     model_cfg.post = opt.post
+    model_cfg.vlm = opt.vlm
 
     model_cfg.datasets.slam = opt.datasets.slam
 
@@ -730,12 +1052,53 @@ def main(opt):
             load_obs=True,
         )
         test_fp(dl, opt, model_cfg)
+    elif opt.test_mode == "collision":
+        diffusion_model = build_model_from_ckpt(opt)
+        set_test_cfg(opt, diffusion_model.opt)
+
+        torch.manual_seed(123)
+
+        dl, ds = build_dataloader(
+            opt.testdata,
+            diffusion_model.opt,
+            is_train=False,
+            shuffle=True,
+            batch_size=1,
+            num_workers=1,
+            load_obs=True,
+        )
+        test_collision_optimization(diffusion_model, dl, opt, skip=opt.skip)
+
+    elif opt.test_mode == "count":
+        diffusion_model = build_model_from_ckpt(opt)
+        set_test_cfg(opt, diffusion_model.opt)
+        total = sum(p.numel() for p in diffusion_model.parameters())
+        trainable = sum(p.numel() for p in diffusion_model.parameters() if p.requires_grad)
+        # Assume float32 (4 bytes per parameter)
+        bytes_per_param = 4
+        total_mb = total * bytes_per_param / (1024**2)
+        trainable_mb = trainable * bytes_per_param / (1024**2)
+        print("Model parameters (test_mode=count):")
+        print(f"  Total:     {total:,}  ({total_mb:.2f} MB)")
+        print(f"  Trainable: {trainable:,}  ({trainable_mb:.2f} MB)")
+        return
 
     hand_file, obj_file = aggregate_prediction(opt)
     
-    eval_hotclip_pose6d(pred_file=obj_file, split=opt.testdata.testsplit, skip_not_there=True, )
-    eval_hotclip_hoi(obj_pred_file=obj_file, hand_pred_file=hand_file, split=opt.testdata.testsplit, skip_not_there=True)
-    eval_hotclip_joints(pred_file=hand_file, split=opt.testdata.testsplit, skip_not_there=True, )
+    # Prepare dataset-specific kwargs for evaluation
+    dataset_name = getattr(opt.testdata, "name", "hotclip")
+    ds_param = "h2o" if dataset_name == "h2o" else "hotclip"
+    
+    eval_kwargs = {
+        "gt_file": opt.testdata.data_path,
+        "split": opt.testdata.testsplit,
+        "skip_not_there": True,
+        "ds": ds_param,
+    }
+    
+    eval_hotclip_pose6d(pred_file=obj_file, **eval_kwargs, align_rt=False)
+    eval_hotclip_hoi(obj_pred_file=obj_file, hand_pred_file=hand_file, **eval_kwargs)
+    eval_hotclip_joints(pred_file=hand_file, **eval_kwargs)
 
     return
 
