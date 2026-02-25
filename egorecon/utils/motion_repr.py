@@ -13,6 +13,7 @@ from egorecon.manip.lafan1.utils import rotate_at_frame_w_obj
 class HandWrapper(nn.Module):
     def __init__(self, mano_dir):
         super().__init__()
+        self.mano_dir = mano_dir
         sided_mano_models = {
             "left": smplx.create(
                 os.path.join(mano_dir, "MANO_LEFT.pkl"),
@@ -29,6 +30,10 @@ class HandWrapper(nn.Module):
         }
         self._sided_mano_models = sided_mano_models
         self.sided_mano_models = nn.ModuleDict(sided_mano_models)
+        
+        # Create models with use_pca=False for pose optimization
+        # These are lazy-loaded when needed
+        self._sided_mano_models_pose = None
     
     @property
     def smplx2mano(self):
@@ -166,6 +171,133 @@ class HandWrapper(nn.Module):
             hand_joints = hand_joints[..., self.smplx2mano, :]
 
         return hand_verts, hand_faces, hand_joints
+    
+    def _get_pose_models(self):
+        """Lazy-load MANO models with use_pca=False for full pose optimization."""
+        if self._sided_mano_models_pose is None:
+            self._sided_mano_models_pose = {
+                "left": smplx.create(
+                    os.path.join(self.mano_dir, "MANO_LEFT.pkl"),
+                    "mano",
+                    is_rhand=False,
+                    flat_hand_mean=True,
+                    use_pca=False,
+                ),
+                "right": smplx.create(
+                    os.path.join(self.mano_dir, "MANO_RIGHT.pkl"),
+                    "mano",
+                    is_rhand=True,
+                    flat_hand_mean=True,
+
+                    use_pca=False,
+                ),
+            }
+            # Move to same device as existing models
+            try:
+                device = next(self.sided_mano_models["left"].parameters()).device
+                self._sided_mano_models_pose["left"] = self._sided_mano_models_pose["left"].to(device)
+                self._sided_mano_models_pose["right"] = self._sided_mano_models_pose["right"].to(device)
+            except (StopIteration, AttributeError):
+                # If no parameters or device detection fails, models are likely on CPU
+                pass
+        return self._sided_mano_models_pose
+    
+    def hand_para2verts_faces_joints_with_pose(
+        self, hand_para, hand_shape=None, side="right", my_order=False
+    ):
+        """
+        Similar to hand_para2verts_faces_joints but accepts full pose (45 dims) instead of PCA (15 dims).
+        
+        :param hand_para: (B, T, 3+3+45) - global_orient(3), transl(3), pose(45)
+        :param hand_shape: (B, T, 10) - betas
+        :param side: 'left' or 'right'
+        :param my_order: Whether to reorder joints
+        """
+        if hand_shape is None:
+            assert hand_para.shape[-1] == 3 + 3 + 45 + 10, (
+                f"hand_para shape: {hand_para.shape}, expected (..., 61) for pose mode"
+            )
+            hand_para, hand_shape = torch.split(hand_para, [3 + 3 + 45, 10], dim=-1)
+
+        pref_dim = hand_para.shape[:-1]
+        hand_para = hand_para.reshape(-1, hand_para.shape[-1])
+        hand_shape = hand_shape.reshape(-1, hand_shape.shape[-1])
+
+        model = self._get_pose_models()[side]
+        if isinstance(hand_para, torch.Tensor):
+            body_params_dict = {
+                "transl": hand_para[:, 3:6],
+                "global_orient": hand_para[:, :3],
+                "betas": hand_shape,
+                "hand_pose": hand_para[:, 6:],  # 45 dims for full pose
+            }
+        elif isinstance(hand_para, dict):
+            body_params_dict = hand_para
+        else:
+            raise ValueError(f"Invalid hand_para type: {type(hand_para)}")
+
+        mano_out = model(**body_params_dict)
+        hand_verts = mano_out.vertices
+        hand_faces = model.faces_tensor.repeat(hand_verts.shape[0], 1, 1)
+        hand_joints = mano_out.joints
+
+        hand_verts = hand_verts.reshape(*pref_dim, -1, 3)
+        hand_faces = hand_faces.reshape(*pref_dim, -1, 3)
+        hand_joints = hand_joints.reshape(*pref_dim, *hand_joints.shape[-2:])
+
+        if my_order:
+            # order by
+            hand_joints = hand_joints[..., self.smplx2mano, :]
+
+        return hand_verts, hand_faces, hand_joints
+    
+    def pca_to_pose(self, pca: torch.Tensor, side: str = "right") -> torch.Tensor:
+        """
+        Convert PCA coefficients to full pose (45 dims).
+        
+        Args:
+            pca: (..., 15) PCA coefficients
+            side: 'left' or 'right'
+            
+        Returns:
+            pose: (..., 45) full pose parameters
+        """
+        model = self.sided_mano_models[side]
+        # Get PCA components and mean from the model
+        components = model.hand_components  # (15, 45)
+        mean = model.hand_mean  # (45,)
+        
+        # Convert to pose: pose = mean + pca @ components
+        pca_flat = pca.reshape(-1, 15)
+        pose_flat = mean.unsqueeze(0) + torch.matmul(pca_flat, components)  # (N, 45)
+        pose = pose_flat.reshape(*pca.shape[:-1], 45)
+        
+        return pose
+    
+    def pose_to_pca(self, pose: torch.Tensor, side: str = "right") -> torch.Tensor:
+        """
+        Convert full pose (45 dims) to PCA coefficients (15 dims).
+        
+        Args:
+            pose: (..., 45) full pose parameters
+            side: 'left' or 'right'
+            
+        Returns:
+            pca: (..., 15) PCA coefficients
+        """
+        model = self.sided_mano_models[side]
+        # Get PCA components and mean from the model
+        components = model.hand_components  # (15, 45)
+        mean = model.hand_mean  # (45,)
+        
+        # Convert to PCA: pca = (pose - mean) @ components.T
+        # components.T is pseudo-inverse since components is orthonormal
+        pose_flat = pose.reshape(-1, 45)
+        pose_centered = pose_flat - mean.unsqueeze(0)  # (N, 45)
+        pca_flat = torch.matmul(pose_centered, components.T)  # (N, 15)
+        pca = pca_flat.reshape(*pose.shape[:-1], 15)
+        
+        return pca
 
 
 def cano_seq_mano(
